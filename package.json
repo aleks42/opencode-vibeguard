@@ -1,7 +1,7 @@
 {
   "name": "opencode-vibeguard",
-  "version": "0.1.0",
-  "description": "OpenCode plugin: redacts sensitive data into VibeGuard-style placeholders (__VG_...__) before sending to the LLM, restores it after the response, and restores tool arguments before local execution",
+  "version": "0.2.0",
+  "description": "OpenCode plugin (V2 API): redacts sensitive data into VibeGuard-style placeholders (__VG_...__) before sending to the LLM, and restores tool arguments before local execution",
   "type": "module",
   "main": "./src/index.js",
   "exports": "./src/index.js",

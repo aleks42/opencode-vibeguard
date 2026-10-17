@@ -8,6 +8,19 @@ import { PlaceholderSession } from "../src/session.js"
 
 const PLACEHOLDER_RE = /__VG_EMAIL_[a-f0-9]{12}__/
 
+/** Stand-in for the V2 plugin Context: records every registered hook. */
+function makeContext(directory) {
+  const sessionHooks = new Map()
+  const toolHooks = new Map()
+  return {
+    sessionHooks,
+    toolHooks,
+    location: { directory },
+    session: { hook: async (name, callback) => void sessionHooks.set(name, callback) },
+    tool: { hook: async (name, callback) => void toolHooks.set(name, callback) },
+  }
+}
+
 function makeSession() {
   return new PlaceholderSession({ prefix: "__VG_", ttlMs: 0, maxMappings: 1000 })
 }
@@ -70,20 +83,21 @@ test("plugin keeps a session stable and rotates the placeholder across sessions"
     )
     process.env.OPENCODE_VIBEGUARD_CONFIG = configPath
 
-    const { VibeGuardPrivacy } = await import("../src/index.js")
-    const hooks = await VibeGuardPrivacy({ directory: root })
-    const transform = hooks["experimental.chat.messages.transform"]
+    const { default: plugin } = await import("../src/index.js")
+    const ctx = makeContext(root)
+    await plugin.setup(ctx)
+    const transform = ctx.sessionHooks.get("context")
 
     const value = probeValue()
     const redact = async (sessionID) => {
       const messages = [
         {
-          info: { sessionID, role: "user" },
-          parts: [{ type: "text", text: `contact ${value} please` }],
+          role: "user",
+          content: [{ type: "text", text: `contact ${value} please` }],
         },
       ]
-      await transform({}, { messages })
-      const out = messages[0].parts[0].text
+      await transform({ sessionID, system: [], messages })
+      const out = messages[0].content[0].text
       const m = PLACEHOLDER_RE.exec(out)
       assert.ok(m, `expected a placeholder for ${sessionID}`)
       return m[0]

@@ -10,6 +10,19 @@ function tempDir() {
   return mkdtempSync(path.join(os.tmpdir(), "vibeguard-log-"))
 }
 
+/** Stand-in for the V2 plugin Context: records every registered hook. */
+function makeContext(directory) {
+  const sessionHooks = new Map()
+  const toolHooks = new Map()
+  return {
+    sessionHooks,
+    toolHooks,
+    location: { directory },
+    session: { hook: async (name, callback) => void sessionHooks.set(name, callback) },
+    tool: { hook: async (name, callback) => void toolHooks.set(name, callback) },
+  }
+}
+
 function pad(value) {
   return String(value).padStart(2, "0")
 }
@@ -181,32 +194,30 @@ test("plugin end-to-end: debug logs metadata and the plaintext secret", async ()
     )
     process.env.OPENCODE_VIBEGUARD_CONFIG = configPath
 
-    const { VibeGuardPrivacy } = await import("../src/index.js")
-    const hooks = await VibeGuardPrivacy({ directory: root })
+    const { default: plugin } = await import("../src/index.js")
+    const ctx = makeContext(root)
+    await plugin.setup(ctx)
 
     const secret = ["john.doe", "corp.org"].join(String.fromCharCode(64))
     const messages = [
       {
-        info: { sessionID: "ses_test", role: "user" },
-        parts: [{ type: "text", text: `contact ${secret} please` }],
+        role: "user",
+        content: [{ type: "text", text: `contact ${secret} please` }],
       },
       {
-        info: { sessionID: "ses_test", role: "tool" },
-        parts: [
+        role: "tool",
+        content: [
           {
-            type: "tool",
-            tool: "read",
-            state: {
-              status: "completed",
-              input: { filePath: "src/.env" },
-              output: `EMAIL=${secret}`,
-            },
+            type: "tool-result",
+            id: "call_1",
+            name: "read",
+            result: { type: "text", value: `EMAIL=${secret}` },
           },
         ],
       },
     ]
 
-    await hooks["experimental.chat.messages.transform"]({}, { messages })
+    await ctx.sessionHooks.get("context")({ sessionID: "ses_test", system: [], messages })
 
     const file = path.join(root, "opencode", "log", `vibeguard-${localDate(Date.now())}.log`)
     let content = readFileSync(file, "utf8")
@@ -214,15 +225,15 @@ test("plugin end-to-end: debug logs metadata and the plaintext secret", async ()
     const real = secret.replace(/\./g, "\\.")
     assert.match(content, new RegExp(`${real} -> __VG_EMAIL_[a-f0-9]{12}__`), "debug log records the real value")
     assert.match(content, /categories=EMAIL:2/)
-    assert.match(content, /filePath=src\/\.env .* offset=\d+ len=\d+ source=tool:read session=ses_test/)
+    assert.match(content, /offset=\d+ len=\d+ source=tool-result session=ses_test/)
     assert.match(content, /\bDEBUG match\b/)
     assert.doesNotMatch(content, /placeholder=|plain=/)
 
-    const placeholder = messages[0].parts[0].text.match(/__VG_EMAIL_[a-f0-9]{12}__/)[0]
-    await hooks["experimental.text.complete"]({ sessionID: "ses_test" }, { text: placeholder })
+    const placeholder = messages[0].content[0].text.match(/__VG_EMAIL_[a-f0-9]{12}__/)[0]
+    await ctx.toolHooks.get("execute.before")({ tool: "bash", sessionID: "ses_test", input: { command: placeholder } })
     content = readFileSync(file, "utf8")
     assert.match(content, new RegExp(`${placeholder} -> ${real}`), "restore logs the inverse mapping")
-    assert.match(content, /source=text:assistant session=ses_test/)
+    assert.match(content, /source=tool:bash session=ses_test/)
   } finally {
     if (previousData === undefined) delete process.env.XDG_DATA_HOME
     else process.env.XDG_DATA_HOME = previousData
@@ -250,18 +261,19 @@ test("plugin end-to-end: info level never logs the plaintext secret", async () =
     )
     process.env.OPENCODE_VIBEGUARD_CONFIG = configPath
 
-    const { VibeGuardPrivacy } = await import("../src/index.js")
-    const hooks = await VibeGuardPrivacy({ directory: root })
+    const { default: plugin } = await import("../src/index.js")
+    const ctx = makeContext(root)
+    await plugin.setup(ctx)
 
     const secret = ["jane.doe", "corp.org"].join(String.fromCharCode(64))
     const messages = [
       {
-        info: { sessionID: "ses_info", role: "user" },
-        parts: [{ type: "text", text: `contact ${secret} please` }],
+        role: "user",
+        content: [{ type: "text", text: `contact ${secret} please` }],
       },
     ]
 
-    await hooks["experimental.chat.messages.transform"]({}, { messages })
+    await ctx.sessionHooks.get("context")({ sessionID: "ses_info", system: [], messages })
 
     const file = path.join(root, "opencode", "log", `vibeguard-${localDate(Date.now())}.log`)
     const content = readFileSync(file, "utf8")

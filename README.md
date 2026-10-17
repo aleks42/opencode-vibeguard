@@ -9,13 +9,21 @@ Inspired by [VibeGuard](https://github.com/inkdust2021/VibeGuard).
 
 ![Screenshot](./screenshot.png)
 
-An OpenCode plugin that:
+An OpenCode plugin (V2 plugin API) that:
 
 - Replaces configured sensitive strings with placeholders **before requests are sent to the LLM provider** (the provider never sees plaintext)
-- Restores placeholders back to the original text **after the model output completes** (more natural local display/persistence)
 - Restores placeholders **before tool execution** (e.g. `bash` / `write` / `edit`) so local tools run with real values
 
 Note: OpenCode tool calls are stored in the DB with the **real executed args/output**. Before each request, this plugin also redacts **historical tool inputs/outputs** to prevent plaintext from being sent upstream in later turns.
+
+Requires OpenCode **2.x**. OpenCode V1 is not supported: V2 does not execute V1
+plugin implementations, and the V1 hooks this plugin used no longer exist.
+
+Known limitation vs. V1: V2 has **no** equivalent of V1's
+`experimental.text.complete`, so placeholders are **not** restored in the
+assistant's visible response text. Tool-argument restoration is unaffected. The
+model can still use a placeholder verbatim in a tool call, and the real value is
+substituted locally at execution time.
 
 Placeholder format (aligned with VibeGuard):
 
@@ -25,7 +33,7 @@ Placeholder format (aligned with VibeGuard):
 
 ## Coverage and limitations
 
-- During streaming (`text-delta`) a placeholder may briefly appear; it is restored at `text-end`.
+- In the assistant's visible response a placeholder stays visible: V2 has no inbound text hook to restore it (see the limitation above). It is only substituted back locally when the model uses it in a tool call.
 - National phone numbers (no `+`) are redacted only when a nearby label (e.g. `phone`, `tel`, `mobile`) is present; an unlabelled national number is left intact. Grouped numbers (`8 900 123 45 67`), raw `7`/`8` + 10-digit numbers and pure 10-digit national numbers (`8924187722`) are all covered, and camelCase labels such as `mobilePhone` count. International `+` numbers need no label.
 - Checksum-based types (`snils`, `inn`, `iban`, `cpf`, `cnpj`, `ogrn`, `ogrnip`, `pesel`, `aadhaar`, `card`, `imei`) redact only values that pass their checksum; made-up or invalid numbers are left untouched. SNILS is matched both formatted (no label) and as raw 11 digits (label required).
 - IBAN is matched only in contiguous form (e.g. `GB82WEST12345698765432`); a space-separated IBAN is **not** redacted.
@@ -74,13 +82,31 @@ security boundary.
 
 ## Install / Use (local dev)
 
-1. Put this plugin directory in your project (e.g. `./opencode-vibeguard/`).
-2. Load it in your OpenCode config:
+1. Put this plugin directory where OpenCode can discover it. Automatically
+   discovered locations are `<config dir>/plugins/` (global) and
+   `<project>/.opencode/plugins/` (project):
+
+```text
+~/.config/opencode/
+└── plugins/
+    └── opencode-vibeguard/
+        ├── index.js
+        ├── package.json
+        └── src/
+```
+
+2. **Config:** no `plugins` entry is needed for a discovered directory. Adding one
+   on top of discovery raises
+   `Plugin with id "vibeguard" is already registered`.
+
+   To point at a directory elsewhere, configure it explicitly — V2 only accepts a
+   **directory**, not a file (a file target is discarded with
+   `configured plugin path must be a directory`):
 
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": ["file://./opencode-vibeguard/src/index.js"]
+  "plugins": ["file:///C:/path/to/opencode-vibeguard"]
 }
 ```
 
@@ -95,7 +121,7 @@ Reference the package name in `opencode.json` (OpenCode will auto-install it on 
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": ["opencode-vibeguard"]
+  "plugins": ["opencode-vibeguard"]
 }
 ```
 
@@ -104,7 +130,7 @@ You can also pin a version:
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": ["opencode-vibeguard@0.1.0"]
+  "plugins": ["opencode-vibeguard@0.2.0"]
 }
 ```
 
@@ -116,12 +142,13 @@ npm i -D opencode-vibeguard
 # or: bun add -d opencode-vibeguard
 ```
 
-If you prefer to load from your local `node_modules`, use a `file://` plugin path:
+If you prefer to load from your local `node_modules`, use a `file://` plugin path
+pointing at the **package directory** (not at `src/index.js`):
 
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": ["file://./node_modules/opencode-vibeguard/src/index.js"]
+  "plugins": ["file://./node_modules/opencode-vibeguard"]
 }
 ```
 
@@ -224,7 +251,7 @@ Logging is configured only in `vibeguard.config.json` (`log` section):
 | `retention_days` | `90` | Delete the plugin's own `vibeguard-*.log` files older than this many days. `0` keeps them forever. Other files (including `opencode.log`) are never deleted. |
 
 At `level: "info"` lines contain only metadata: category, placeholder, position,
-and a best-effort source hint (`source=tool:read`, `source=text:assistant`, etc).
+and a best-effort source hint (`source=tool-result`, `source=tool:read`, `source=system`, etc).
 `source` and `session` are always reported last. For `bash` only the tool name is
 recorded (the command is not logged); free-form tool payloads are never logged.
 
@@ -238,9 +265,10 @@ Example lines:
 
 ```
 2026-09-26T12:34:56.789Z INFO redacted redacted=5 categories=EMAIL:3,OPENAI_KEY:2 session=ses_x
-2026-09-26T12:34:56.789Z DEBUG match category=API_KEY secret-value-123 -> __VG_API_KEY_c5c54cb4e629__ filePath=src/.env stream=output offset=1234 len=16 source=tool:read session=ses_x
+2026-09-26T12:34:56.789Z DEBUG match category=EMAIL john.doe@corp.org -> __VG_EMAIL_c5c54cb4e629__ at=messages[2].content[1].result.value tool=read offset=1234 len=16 source=tool-result session=ses_x
 ```
 
 When no config file is found or `enabled=false`, the plugin is a no-op and writes
-no logs at all. Note: the source file is only a hint — for `bash` the file is
-unknown, and text/reasoning parts have no file.
+no logs at all. Note: `at` is the position in the outgoing request and `tool` the
+tool name — for `bash` only the name is recorded, and free-form payloads are never
+logged.

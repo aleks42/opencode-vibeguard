@@ -1,27 +1,35 @@
 import { loadConfig } from "./config.js"
 import { buildPatternSet } from "./patterns.js"
 import { PlaceholderSession } from "./session.js"
-import { redactText } from "./engine.js"
-import { redactDeep, restoreDeep } from "./deep.js"
-import { restoreText } from "./restore.js"
 import { createLogger } from "./log.js"
+import { redactRequest, restoreToolInput } from "./targets.js"
 
 /**
- * Tool input fields that are safe to record as a source hint. Never includes
- * free-form payloads (command/content/newString) which may themselves hold secrets.
+ * OpenCode plugin entrypoint (V2 plugin API).
+ *
+ * Outbound direction (redaction) runs on every request that carries the
+ * transcript, so the provider never receives real secrets:
+ * - `session.hook("context")`    — the agent loop
+ * - `session.hook("compaction")` — history summarization
+ * - `session.hook("generate")`   — auxiliary generation
+ * - `session.hook("title")`      — session titles
+ *
+ * Inbound direction (restoration) runs before a tool is executed locally, so the
+ * tool receives real values while the transcript keeps only placeholders:
+ * - `tool.hook("execute.before")`
+ *
+ * V2 registers each transcript hook kind explicitly; there is no single
+ * "all requests" hook, and the request payload is redacted in place.
+ *
+ * NOTE: V2 has no equivalent of V1's `experimental.text.complete`, so
+ * placeholders are not restored in the assistant's visible response text.
+ *
+ * NOTE: to reduce the risk of misuse, this plugin is a no-op when no config file
+ * is found or `enabled=false`.
  */
-const SAFE_INPUT_KEYS = ["filePath", "path", "pattern", "glob", "include", "query"]
 
-function pickSafeInput(input) {
-  const out = {}
-  if (input && typeof input === "object") {
-    for (const key of SAFE_INPUT_KEYS) {
-      const value = input[key]
-      if (typeof value === "string" && value) out[key] = value
-    }
-  }
-  return out
-}
+/** Hook kinds that carry the transcript and therefore need redaction. */
+const REDACT_HOOKS = ["context", "compaction", "generate", "title"]
 
 function formatCategories(categories) {
   return [...categories.entries()]
@@ -34,60 +42,51 @@ function bumpCategory(categories, category) {
   categories.set(category, (categories.get(category) ?? 0) + 1)
 }
 
-/**
- * OpenCode plugin entrypoint:
- * - `experimental.chat.messages.transform`: redact all messages before the LLM request (the provider never sees real values)
- * - `tool.execute.before`: restore placeholders before tool execution (local execution gets the real values)
- *
- * NOTE: to reduce the risk of misuse, this plugin is a no-op when no config file is found or `enabled=false`.
- */
-export const VibeGuardPrivacy = async (ctx) => {
-  const config = await loadConfig(ctx.directory)
+export default {
+  id: "vibeguard",
+  async setup(ctx) {
+    const config = await loadConfig(ctx?.location?.directory)
 
-  if (!config.enabled) return {}
+    if (!config.enabled) return
 
-  const patterns = buildPatternSet(config.patterns)
-  const sessions = new Map()
-  const logger = createLogger({
-    enabled: config.log.enabled,
-    level: config.log.level,
-    file: config.log.file,
-    retentionDays: config.log.retentionDays,
-  })
-
-  logger.info("initialized", {
-    config: config.loadedFrom || "unknown",
-    log_level: logger.level,
-    log: logger.path,
-  })
-
-  const getSession = (sessionID) => {
-    const key = String(sessionID ?? "")
-    if (!key) return null
-    const existing = sessions.get(key)
-    if (existing) return existing
-    const created = new PlaceholderSession({
-      prefix: config.prefix,
-      ttlMs: config.ttlMs,
-      maxMappings: config.maxMappings,
+    const patterns = buildPatternSet(config.patterns)
+    const sessions = new Map()
+    const logger = createLogger({
+      enabled: config.log.enabled,
+      level: config.log.level,
+      file: config.log.file,
+      retentionDays: config.log.retentionDays,
     })
-    sessions.set(key, created)
-    return created
-  }
 
-  return {
-    "experimental.chat.messages.transform": async (_input, output) => {
-      const msgs = output?.messages
-      if (!Array.isArray(msgs) || msgs.length === 0) return
+    logger.info("initialized", {
+      config: config.loadedFrom || "unknown",
+      log_level: logger.level,
+      log: logger.path,
+      api: "v2",
+    })
 
-      const sessionID = msgs[0]?.info?.sessionID ?? msgs[0]?.parts?.[0]?.sessionID
+    const getSession = (sessionID) => {
+      const key = String(sessionID ?? "")
+      if (!key) return null
+      const existing = sessions.get(key)
+      if (existing) return existing
+      const created = new PlaceholderSession({
+        prefix: config.prefix,
+        ttlMs: config.ttlMs,
+        maxMappings: config.maxMappings,
+      })
+      sessions.set(key, created)
+      return created
+    }
+
+    const onRequest = async (event) => {
+      const sessionID = event?.sessionID
       const session = getSession(sessionID)
       if (!session) return
 
       session.cleanup()
 
       const summary = { redacted: 0, categories: new Map() }
-
       const track = (source, base) => (match) => {
         summary.redacted++
         bumpCategory(summary.categories, match.category)
@@ -103,72 +102,7 @@ export const VibeGuardPrivacy = async (ctx) => {
         })
       }
 
-      for (const msg of msgs) {
-        const role = msg?.info?.role ?? "unknown"
-        const parts = Array.isArray(msg?.parts) ? msg.parts : []
-        for (const part of parts) {
-          if (!part) continue
-
-          // Plain text (user/assistant)
-          if (part.type === "text") {
-            if (part.ignored) continue
-            if (!part.text || typeof part.text !== "string") continue
-            part.text = redactText(part.text, patterns, session, track(`text:${role}`)).text
-            continue
-          }
-
-          // Reasoning text (some models/configs feed it into the prompt)
-          if (part.type === "reasoning") {
-            if (!part.text || typeof part.text !== "string") continue
-            part.text = redactText(part.text, patterns, session, track(`reasoning:${role}`)).text
-            continue
-          }
-
-          // Tool calls/output: the most common leak source (e.g. reading .env)
-          if (part.type === "tool") {
-            const state = part.state
-            if (!state || typeof state !== "object") continue
-
-            const tool = part.tool ?? "tool"
-            const base = pickSafeInput(state.input)
-
-            // Deep-redact tool input as well: the real executed args contain plaintext
-            // (restored by tool.execute.before). Without redacting here again, later
-            // turns would send the plaintext args to the LLM.
-            if (state.input && typeof state.input === "object") {
-              redactDeep(state.input, patterns, session, track(`tool:${tool}`, base))
-            }
-
-            if (state.status === "completed" && typeof state.output === "string") {
-              state.output = redactText(
-                state.output,
-                patterns,
-                session,
-                track(`tool:${tool}`, { ...base, stream: "output" }),
-              ).text
-              continue
-            }
-            if (state.status === "error" && typeof state.error === "string") {
-              state.error = redactText(
-                state.error,
-                patterns,
-                session,
-                track(`tool:${tool}`, { ...base, stream: "error" }),
-              ).text
-              continue
-            }
-            if (state.status === "pending" && typeof state.raw === "string") {
-              state.raw = redactText(
-                state.raw,
-                patterns,
-                session,
-                track(`tool:${tool}`, { ...base, stream: "raw" }),
-              ).text
-              continue
-            }
-          }
-        }
-      }
+      redactRequest(event, patterns, session, track)
 
       if (summary.redacted > 0) {
         logger.info("redacted", {
@@ -177,53 +111,22 @@ export const VibeGuardPrivacy = async (ctx) => {
           categories: formatCategories(summary.categories),
         })
       }
-    },
+    }
 
-    "experimental.text.complete": async (input, output) => {
-      if (!output || typeof output !== "object") return
-      if (typeof output.text !== "string" || !output.text) return
-      const session = getSession(input?.sessionID)
+    await Promise.all(REDACT_HOOKS.map((name) => ctx.session.hook(name, onRequest)))
+
+    await ctx.tool.hook("execute.before", async (event) => {
+      const session = getSession(event?.sessionID)
       if (!session) return
       session.cleanup()
 
+      const tool = event?.tool ?? "tool"
       const summary = { restored: 0, categories: new Map() }
       const track = (restored) => {
         summary.restored++
         bumpCategory(summary.categories, restored.category)
         logger.debug("restore", {
-          session: input?.sessionID,
-          category: restored.category,
-          mapping: [restored.placeholder, restored.original],
-          source: "text:assistant",
-          offset: restored.start,
-          len: restored.end - restored.start,
-        })
-      }
-
-      output.text = restoreText(output.text, session, track)
-
-      if (summary.restored > 0) {
-        logger.info("restored", {
-          session: input?.sessionID,
-          restored: summary.restored,
-          source: "text:assistant",
-          categories: formatCategories(summary.categories),
-        })
-      }
-    },
-
-    "tool.execute.before": async (input, output) => {
-      const session = getSession(input?.sessionID)
-      if (!session) return
-      session.cleanup()
-
-      const tool = input?.tool ?? "tool"
-      const summary = { restored: 0, categories: new Map() }
-      const track = (restored) => {
-        summary.restored++
-        bumpCategory(summary.categories, restored.category)
-        logger.debug("restore", {
-          session: input?.sessionID,
+          session: event?.sessionID,
           category: restored.category,
           mapping: [restored.placeholder, restored.original],
           source: `tool:${tool}`,
@@ -233,16 +136,16 @@ export const VibeGuardPrivacy = async (ctx) => {
         })
       }
 
-      restoreDeep(output?.args, session, track)
+      event.input = restoreToolInput(event.input, session, track)
 
       if (summary.restored > 0) {
         logger.info("restored", {
-          session: input?.sessionID,
+          session: event?.sessionID,
           restored: summary.restored,
           source: `tool:${tool}`,
           categories: formatCategories(summary.categories),
         })
       }
-    },
-  }
+    })
+  },
 }
