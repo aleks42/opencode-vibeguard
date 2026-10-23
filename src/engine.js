@@ -123,7 +123,14 @@ export function redactText(input, patterns, session, onMatch) {
   for (const rule of patterns.regex) {
     const baseFlags = String(rule.flags ?? "")
     const flags = baseFlags.includes("g") ? baseFlags : `${baseFlags}g`
-    const re = new RegExp(rule.pattern, flags)
+    let re
+    try {
+      re = new RegExp(rule.pattern, flags)
+    } catch {
+      // A malformed user-supplied pattern must not disable masking by every
+      // other rule; skip just this one.
+      continue
+    }
     for (const m of text.matchAll(re)) {
       if (!m[0]) continue
       const start = m.index ?? -1

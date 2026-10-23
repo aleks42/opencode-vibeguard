@@ -1,7 +1,4 @@
-[![npm](https://img.shields.io/npm/v/opencode-vibeguard)](https://www.npmjs.com/package/opencode-vibeguard)
-[![downloads](https://img.shields.io/npm/dm/opencode-vibeguard)](https://www.npmjs.com/package/opencode-vibeguard)
 [![license](https://img.shields.io/github/license/inkdust2021/opencode-vibeguard)](LICENSE)
-[![node](https://img.shields.io/node/v/opencode-vibeguard)](https://www.npmjs.com/package/opencode-vibeguard)
 
 # opencode-vibeguard
 
@@ -113,44 +110,6 @@ security boundary.
 3. Put `vibeguard.config.json` in your project root (copy from `vibeguard.config.json.example`).
 
 > Safety note: to avoid unexpected modifications, the plugin becomes a no-op if the config file is missing or `enabled=false`.
-
-## Install / Use (npm)
-
-Reference the package name in `opencode.json` (OpenCode will auto-install it on first use):
-
-```jsonc
-{
-  "$schema": "https://opencode.ai/config.json",
-  "plugins": ["opencode-vibeguard"]
-}
-```
-
-You can also pin a version:
-
-```jsonc
-{
-  "$schema": "https://opencode.ai/config.json",
-  "plugins": ["opencode-vibeguard@0.2.0"]
-}
-```
-
-Optional (manual) install via npm/pnpm/bun (useful for offline / reproducible setups):
-
-```bash
-npm i -D opencode-vibeguard
-# or: pnpm add -D opencode-vibeguard
-# or: bun add -d opencode-vibeguard
-```
-
-If you prefer to load from your local `node_modules`, use a `file://` plugin path
-pointing at the **package directory** (not at `src/index.js`):
-
-```jsonc
-{
-  "$schema": "https://opencode.ai/config.json",
-  "plugins": ["file://./node_modules/opencode-vibeguard"]
-}
-```
 
 ## Configuration
 

@@ -812,7 +812,8 @@ export function buildPatternSet(patterns) {
     regexRules.push({ pattern: peeled.pattern, flags: peeled.flags, category })
   }
 
-  // All built-ins are always active.
+  // All built-ins are always active; there is no config selection. The `builtin`
+  // config key is intentionally ignored.
   for (const def of BUILTIN.values()) {
     const items = Array.isArray(def) ? def : [def]
     for (const rule of items) {
@@ -839,8 +840,14 @@ export function buildPatternSet(patterns) {
       // `example.com` skips `user@example.com` but not `myexample.com`, and
       // `127.0.0.1` skips the IP but not `127.0.0.10` or a placeholder tail.
       const escaped = entry.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-      return new RegExp(`(?<![\\w.-])${escaped}(?![\\w.-])`, "i")
+      try {
+        return new RegExp(`(?<![\\w.-])${escaped}(?![\\w.-])`, "i")
+      } catch {
+        // A malformed exclude entry must not disable the whole pattern set.
+        return null
+      }
     })
+    .filter(Boolean)
 
   const contextWindow =
     Number.isFinite(raw.context_window) && Number(raw.context_window) >= 0 ? Number(raw.context_window) : 30

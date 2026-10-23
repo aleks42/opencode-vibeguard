@@ -1,34 +1,14 @@
 {
   "name": "opencode-vibeguard",
   "version": "0.2.0",
-  "description": "OpenCode plugin (V2 API): redacts sensitive data into VibeGuard-style placeholders (__VG_...__) before sending to the LLM, and restores tool arguments before local execution",
+  "private": true,
   "type": "module",
-  "main": "./src/index.js",
-  "exports": "./src/index.js",
-  "files": [
-    "src",
-    "vibeguard.config.json.example"
-  ],
+  "description": "Secret masking plugin for OpenCode V2: redacts sensitive values before they reach the model, restores them before local tool execution.",
+  "exports": {
+    ".": "./index.js"
+  },
+  "license": "MIT",
   "scripts": {
-    "test": "node --test",
-    "prepack": "npm test"
-  },
-  "keywords": [
-    "opencode",
-    "opencode-plugin",
-    "vibeguard",
-    "privacy",
-    "redaction",
-    "secrets",
-    "pii"
-  ],
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/inkdust2021/opencode-vibeguard.git"
-  },
-  "bugs": {
-    "url": "https://github.com/inkdust2021/opencode-vibeguard/issues"
-  },
-  "homepage": "https://github.com/inkdust2021/opencode-vibeguard#readme",
-  "license": "MIT"
+    "test": "node --test"
+  }
 }

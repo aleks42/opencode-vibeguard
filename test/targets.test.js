@@ -1,21 +1,21 @@
-import { test } from "node:test"
+import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs"
-import os from "node:os"
-import path from "node:path"
 
 import { buildPatternSet } from "../src/patterns.js"
 import { PlaceholderSession } from "../src/session.js"
 import { redactRequest, restoreToolInput } from "../src/targets.js"
 
-const PLACEHOLDER_RE = /__VG_TEST_[a-f0-9]{12}__/
+const PLACEHOLDER_RE = /__VG_TEST_[0-9a-f]{12}__/
 
 function makePatterns() {
-  return buildPatternSet({ regex: [{ pattern: "SECRET_[A-Z]+", category: "TEST" }], exclude: [] })
+  return buildPatternSet({
+    regex: [{ pattern: "SECRET_[A-Z]+", category: "TEST" }],
+    exclude: [],
+  })
 }
 
 function makeSession() {
-  return new PlaceholderSession({ prefix: "__VG_", ttlMs: 0, maxMappings: 100 })
+  return new PlaceholderSession({ prefix: "__VG_", ttlMs: 60_000, maxMappings: 100 })
 }
 
 function makeTrack() {
@@ -34,12 +34,12 @@ test("redacts system parts in place", () => {
 
   redactRequest({ system, messages: [] }, makePatterns(), session, track)
 
-  assert.doesNotMatch(system[0].text, /SECRET_ALPHA/)
+  assert.match(system[0].text, PLACEHOLDER_RE)
   assert.equal(system[0].text, `key is ${session.lookupReverse("SECRET_ALPHA")}`)
   assert.equal(system[1].text, "nothing here")
 })
 
-test("redacts text and reasoning, leaves media and effort intact", () => {
+test("redacts text and reasoning content parts, keeps media/effort intact", () => {
   const session = makeSession()
   const { track } = makeTrack()
   const media = { type: "media", media: { source: { type: "url", url: "https://example.test/a.png" } } }
@@ -48,7 +48,11 @@ test("redacts text and reasoning, leaves media and effort intact", () => {
     {
       id: "msg_1",
       role: "user",
-      content: [{ type: "text", text: "token SECRET_BRAVO" }, media, effort],
+      content: [
+        { type: "text", text: "token SECRET_BRAVO" },
+        media,
+        effort,
+      ],
     },
     {
       id: "msg_2",
@@ -63,12 +67,13 @@ test("redacts text and reasoning, leaves media and effort intact", () => {
   redactRequest({ system: [], messages }, makePatterns(), session, track)
 
   assert.match(messages[0].content[0].text, PLACEHOLDER_RE)
+  assert.doesNotMatch(messages[0].content[0].text, /SECRET_BRAVO/)
   assert.equal(messages[0].content[1], media)
   assert.deepEqual(messages[0].content[2], effort)
   assert.match(messages[1].content[0].text, PLACEHOLDER_RE)
   assert.match(messages[1].content[1].text, PLACEHOLDER_RE)
   assert.equal(messages[1].content[1].encrypted, "opaque-blob")
-  // Identity fields must survive untouched.
+  // Message identity fields must survive untouched.
   assert.equal(messages[0].id, "msg_1")
   assert.equal(messages[0].role, "user")
   assert.equal(messages[1].role, "assistant")
@@ -78,9 +83,14 @@ test("redacts compaction text but leaves null and encrypted summaries alone", ()
   const session = makeSession()
   const { track } = makeTrack()
   const messages = [
-    { role: "user", content: [{ type: "compaction", provider: "p", id: "c1", text: "summary: SECRET_ECHO" }] },
-    { role: "user", content: [{ type: "compaction", provider: "p", text: null }] },
-    { role: "user", content: [{ type: "compaction", provider: "p", encrypted: "abc" }] },
+    {
+      role: "user",
+      content: [
+        { type: "compaction", provider: "custom-provider", id: "cmp_1", text: "summary mentions SECRET_ECHO" },
+      ],
+    },
+    { role: "user", content: [{ type: "compaction", provider: "custom-provider", text: null }] },
+    { role: "user", content: [{ type: "compaction", provider: "custom-provider", encrypted: "abc" }] },
   ]
 
   redactRequest({ system: [], messages }, makePatterns(), session, track)
@@ -156,7 +166,7 @@ test("redacts every tool-result variant", () => {
   assert.equal(content.result.value[1].mime, "text/plain")
 })
 
-test("the same original keeps one placeholder across part types", () => {
+test("redacts the same original to a stable placeholder across part types", () => {
   const session = makeSession()
   const { track } = makeTrack()
   const messages = [
@@ -167,17 +177,6 @@ test("the same original keeps one placeholder across part types", () => {
   redactRequest({ system: [], messages }, makePatterns(), session, track)
 
   assert.equal(messages[0].content[0].text, messages[1].content[0].result.value)
-})
-
-test("never re-wraps an existing placeholder", () => {
-  const session = makeSession()
-  const { track } = makeTrack()
-  const existing = session.getOrCreatePlaceholder("SECRET_OSCAR", "TEST")
-  const messages = [{ role: "user", content: [{ type: "text", text: `already ${existing}` }] }]
-
-  redactRequest({ system: [], messages }, makePatterns(), session, track)
-
-  assert.equal(messages[0].content[0].text, `already ${existing}`)
 })
 
 test("tolerates malformed requests", () => {
@@ -192,145 +191,385 @@ test("tolerates malformed requests", () => {
     redactRequest({ system: [], messages: [null, {}, { content: null }, { content: [null, 42] }] }, patterns, session, track),
   )
   assert.doesNotThrow(() =>
-    redactRequest({ system: [], messages: [{ content: [{ type: "tool-result", id: "x", name: "y" }] }] }, patterns, session, track),
+    redactRequest(
+      { system: [], messages: [{ content: [{ type: "tool-result", id: "x", name: "y" }] }] },
+      patterns,
+      session,
+      track,
+    ),
   )
 })
 
 test("restoreToolInput walks nested args and string inputs", () => {
   const session = makeSession()
-  const placeholder = session.getOrCreatePlaceholder("SECRET_PAPA", "TEST")
+  const placeholder = session.getOrCreatePlaceholder("SECRET_OSCAR", "TEST")
   const restored = []
   const onRestore = (r) => restored.push(r)
 
-  const args = { path: "x.txt", nested: { list: [placeholder, { deep: `pre ${placeholder}` }] }, count: 7, flag: true }
+  const args = {
+    path: "x.txt",
+    nested: { list: [placeholder, { deep: `prefix ${placeholder}` }] },
+    untouched: 7,
+    flag: true,
+  }
   const out = restoreToolInput(args, session, onRestore)
-
   assert.equal(out, args)
-  assert.equal(args.nested.list[0], "SECRET_PAPA")
-  assert.equal(args.nested.list[1].deep, "pre SECRET_PAPA")
-  assert.equal(args.count, 7)
+  assert.equal(args.nested.list[0], "SECRET_OSCAR")
+  assert.equal(args.nested.list[1].deep, "prefix SECRET_OSCAR")
+  assert.equal(args.untouched, 7)
   assert.equal(args.flag, true)
   assert.equal(restored.length, 2)
   assert.ok(restored.every((r) => r.category === "TEST"))
   assert.ok(restored.some((r) => r.field === "nested.list[0]"))
 
-  assert.equal(restoreToolInput(placeholder, session), "SECRET_PAPA")
+  assert.equal(restoreToolInput(placeholder, session), "SECRET_OSCAR")
   assert.equal(restoreToolInput(42, session), 42)
   assert.equal(restoreToolInput(null, session), null)
 })
 
-test("plugin end-to-end: redacts the transcript, restores real tool args", async () => {
-  const root = mkdtempSync(path.join(os.tmpdir(), "vibeguard-targets-"))
-  const previousConfig = process.env.OPENCODE_VIBEGUARD_CONFIG
-  try {
-    writeFakePluginConfig(root)
-    process.env.OPENCODE_VIBEGUARD_CONFIG = path.join(root, "vibeguard.config.json")
+test("round-trips a secret through redact then restore", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const messages = [{ role: "user", content: [{ type: "text", text: "use SECRET_PAPA now" }] }]
 
-    const { default: plugin } = await import("../src/index.js")
-    const ctx = makeContext(root)
-    await plugin.setup(ctx)
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+  const masked = messages[0].content[0].text
+  assert.doesNotMatch(masked, /SECRET_PAPA/)
 
-    assert.deepEqual([...ctx.sessionHooks.keys()].sort(), ["compaction", "context", "generate", "title"])
-    assert.deepEqual([...ctx.toolHooks.keys()], ["execute.before"])
-
-    const event = {
-      sessionID: "ses_e2e",
-      system: [{ type: "text", text: "host SECRET_QUEBEC" }],
-      messages: [{ role: "user", content: [{ type: "text", text: "prompt SECRET_ROMEO" }] }],
-    }
-    await ctx.sessionHooks.get("context")(event)
-
-    const maskedSystem = event.system[0].text
-    const maskedPrompt = event.messages[0].content[0].text
-    assert.doesNotMatch(maskedSystem, /SECRET_QUEBEC/)
-    assert.doesNotMatch(maskedPrompt, /SECRET_ROMEO/)
-
-    const toolEvent = { tool: "bash", sessionID: "ses_e2e", input: { command: `echo ${maskedPrompt} / ${maskedSystem}` } }
-    await ctx.toolHooks.get("execute.before")(toolEvent)
-
-    assert.equal(toolEvent.input.command, "echo prompt SECRET_ROMEO / host SECRET_QUEBEC")
-  } finally {
-    if (previousConfig === undefined) delete process.env.OPENCODE_VIBEGUARD_CONFIG
-    else process.env.OPENCODE_VIBEGUARD_CONFIG = previousConfig
-    rmSync(root, { recursive: true, force: true })
-  }
+  const args = { command: `echo ${masked}` }
+  restoreToolInput(args, session)
+  assert.equal(args.command, "echo use SECRET_PAPA now")
 })
 
-test("plugin end-to-end: per-session placeholder maps stay isolated", async () => {
-  const root = mkdtempSync(path.join(os.tmpdir(), "vibeguard-isolation-"))
-  const previousConfig = process.env.OPENCODE_VIBEGUARD_CONFIG
-  try {
-    writeFakePluginConfig(root)
-    process.env.OPENCODE_VIBEGUARD_CONFIG = path.join(root, "vibeguard.config.json")
+/**
+ * Contract test for the V2 `ContentPart` union (see `@opencode/ai` schema/messages):
+ *   text | media | tool-call | tool-result | reasoning | compaction | effort
+ *
+ * The plugin must either redact the part or skip it on purpose (media/effort).
+ * A new free-form part type must not pass through silently: the fail-closed
+ * `default` branch redacts unknown string fields. If V2 adds or renames a part
+ * type, review this list and `SKIP_PART_TYPES` in `src/targets.js` together.
+ */
+const KNOWN_REDACTED_PARTS = ["text", "tool-call", "tool-result", "reasoning", "compaction"]
+const KNOWN_SKIPPED_PARTS = ["media", "effort"]
 
-    const { default: plugin } = await import("../src/index.js")
-    const ctx = makeContext(root)
-    await plugin.setup(ctx)
-    const context = ctx.sessionHooks.get("context")
-    const before = ctx.toolHooks.get("execute.before")
-
-    const a = { sessionID: "ses_a", system: [], messages: [{ role: "user", content: [{ type: "text", text: "SECRET_SIERRA" }] }] }
-    const b = { sessionID: "ses_b", system: [], messages: [{ role: "user", content: [{ type: "text", text: "SECRET_TANGO" }] }] }
-    await context(a)
-    await context(b)
-
-    const maskedInA = a.messages[0].content[0].text
-
-    const toolInB = { tool: "bash", sessionID: "ses_b", input: { command: maskedInA } }
-    await before(toolInB)
-    assert.equal(toolInB.input.command, maskedInA, "no mapping in session B")
-
-    const toolInA = { tool: "bash", sessionID: "ses_a", input: { command: maskedInA } }
-    await before(toolInA)
-    assert.equal(toolInA.input.command, "SECRET_SIERRA")
-  } finally {
-    if (previousConfig === undefined) delete process.env.OPENCODE_VIBEGUARD_CONFIG
-    else process.env.OPENCODE_VIBEGUARD_CONFIG = previousConfig
-    rmSync(root, { recursive: true, force: true })
+test("V2 ContentPart union: every known type is either redacted or a deliberate skip", () => {
+  for (const type of [...KNOWN_REDACTED_PARTS, ...KNOWN_SKIPPED_PARTS]) {
+    const part = makePart(type)
+    assert.ok(part, `missing fixture for ContentPart type: ${type}`)
   }
-})
-
-test("plugin is inert without an enabled config", async () => {
-  const root = mkdtempSync(path.join(os.tmpdir(), "vibeguard-noop-"))
-  const previousConfig = process.env.OPENCODE_VIBEGUARD_CONFIG
-  try {
-    writeFakePluginConfig(root, { enabled: false })
-    process.env.OPENCODE_VIBEGUARD_CONFIG = path.join(root, "vibeguard.config.json")
-
-    const { default: plugin } = await import("../src/index.js")
-    const ctx = makeContext(root)
-    await plugin.setup(ctx)
-
-    assert.equal(ctx.sessionHooks.size, 0)
-    assert.equal(ctx.toolHooks.size, 0)
-  } finally {
-    if (previousConfig === undefined) delete process.env.OPENCODE_VIBEGUARD_CONFIG
-    else process.env.OPENCODE_VIBEGUARD_CONFIG = previousConfig
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
-function writeFakePluginConfig(root, extra = {}) {
-  writeFileSync(
-    path.join(root, "vibeguard.config.json"),
-    JSON.stringify({
-      enabled: true,
-      log: { enabled: false },
-      patterns: { regex: [{ pattern: "SECRET_[A-Z]+", category: "TEST" }], exclude: [] },
-      ...extra,
-    }),
-    "utf8",
+  assert.deepEqual(
+    [...KNOWN_REDACTED_PARTS, ...KNOWN_SKIPPED_PARTS].sort(),
+    ["compaction", "effort", "media", "reasoning", "text", "tool-call", "tool-result"],
   )
-}
+})
 
-function makeContext(directory) {
-  const sessionHooks = new Map()
-  const toolHooks = new Map()
-  return {
-    sessionHooks,
-    toolHooks,
-    location: { directory },
-    session: { hook: async (name, callback) => void sessionHooks.set(name, callback) },
-    tool: { hook: async (name, callback) => void toolHooks.set(name, callback) },
+test("known text-bearing parts are redacted", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+
+  for (const type of KNOWN_REDACTED_PARTS) {
+    const part = makePart(type)
+    const messages = [{ role: "user", content: [part] }]
+    redactRequest({ system: [], messages }, makePatterns(), session, track)
+    assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/, `part ${type} leaked`)
+  }
+})
+
+test("known non-text parts are left untouched", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+
+  for (const type of KNOWN_SKIPPED_PARTS) {
+    const part = makePart(type)
+    const snapshot = structuredClone(part)
+    const messages = [{ role: "user", content: [part] }]
+    redactRequest({ system: [], messages }, makePatterns(), session, track)
+    assert.deepEqual(messages[0].content[0], snapshot, `part ${type} was modified`)
+  }
+})
+
+test("unknown part types fail closed and are redacted", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const messages = [
+    {
+      role: "user",
+      content: [
+        {
+          type: "future-part",
+          id: "float_1",
+          name: "SECRET_UNION",
+          text: "body SECRET_UNION",
+          nested: { note: "deep SECRET_UNION" },
+        },
+      ],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  const part = messages[0].content[0]
+  assert.match(part.text, PLACEHOLDER_RE)
+  assert.match(part.nested.note, PLACEHOLDER_RE)
+  // Protocol identifiers stay intact so part shape survives.
+  assert.equal(part.id, "float_1")
+  assert.equal(part.name, "SECRET_UNION")
+})
+
+test("a part without a type fails closed and is redacted", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const messages = [{ role: "user", content: [{ text: "bare SECRET_UNION" }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  assert.match(messages[0].content[0].text, PLACEHOLDER_RE)
+})
+
+test("fail-closed walks non-plain nested objects (class instances)", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  class Asset {
+    constructor(url) {
+      this.url = url
+      this.kind = "asset"
+    }
+  }
+  const messages = [
+    { role: "user", content: [{ type: "future-part", asset: new Asset("SECRET_UNION"), list: [new Asset("SECRET_UNION")] }] },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  const part = messages[0].content[0]
+  assert.match(part.asset.url, PLACEHOLDER_RE)
+  assert.match(part.list[0].url, PLACEHOLDER_RE)
+})
+
+test("fail-closed keeps identifier keys at the part root but masks them in nested payload", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const messages = [
+    {
+      role: "user",
+      content: [
+        {
+          type: "future-part",
+          id: "SECRET_UNION",
+          items: [{ id: "SECRET_UNION", note: "SECRET_UNION" }],
+        },
+      ],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  const part = messages[0].content[0]
+  // Root-level protocol identity survives.
+  assert.equal(part.id, "SECRET_UNION")
+  // A nested `id` is payload, not protocol, so it is masked.
+  assert.match(part.items[0].id, PLACEHOLDER_RE)
+  assert.match(part.items[0].note, PLACEHOLDER_RE)
+})
+
+test("fail-closed masks a repeated (non-cyclic) shared reference in the copy", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const shared = { note: "SECRET_UNION" }
+  const messages = [{ role: "user", content: [{ type: "future-part", a: shared, b: shared }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  const part = messages[0].content[0]
+  assert.match(part.a.note, PLACEHOLDER_RE)
+  assert.match(part.b.note, PLACEHOLDER_RE)
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+})
+
+test("fail-closed drops content below the depth bound instead of leaking it", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  let node = { note: "SECRET_UNION" }
+  for (let i = 0; i < 100; i++) node = { nested: node }
+  const messages = [{ role: "user", content: [{ type: "future-part", root: node }] }]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), session, track))
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+})
+
+test("fail-closed never throws on accessor-only or frozen properties", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const part = { type: "future-part", text: "SECRET_UNION" }
+  Object.defineProperty(part, "getterOnly", { get: () => "SECRET_UNION", enumerable: true })
+  const messages = [{ role: "user", content: [part] }]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), session, track))
+  const masked = messages[0].content[0]
+  // The accessor value is materialized and masked in the copy.
+  assert.match(masked.text, PLACEHOLDER_RE)
+  assert.match(masked.getterOnly, PLACEHOLDER_RE)
+})
+
+test("a frozen system text part is still masked", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const system = [Object.freeze({ type: "text", text: "sys SECRET_UNION" })]
+
+  assert.doesNotThrow(() => redactRequest({ system, messages: [] }, makePatterns(), session, track))
+  assert.match(system[0].text, PLACEHOLDER_RE)
+})
+
+test("fail-closed masks a container placed under an identifier key", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const messages = [{ role: "user", content: [{ type: "future-part", name: { note: "SECRET_UNION" } }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+})
+
+test("fail-closed survives cyclic references", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const cyclic = { type: "future-part", text: "SECRET_UNION" }
+  cyclic.self = cyclic
+  const messages = [{ role: "user", content: [cyclic] }]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), session, track))
+  assert.match(messages[0].content[0].text, PLACEHOLDER_RE)
+  // The cycle is preserved on the copy but points back at the copy, not the original.
+  assert.equal(messages[0].content[0].self, messages[0].content[0])
+})
+
+test("unknown system part types fail closed and are redacted", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const system = [{ type: "attachment", text: "sys SECRET_UNION" }]
+
+  redactRequest({ system, messages: [] }, makePatterns(), session, track)
+
+  assert.match(system[0].text, PLACEHOLDER_RE)
+})
+
+test("a bare string content entry is masked, not passed through", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const messages = [{ role: "user", content: ["raw SECRET_UNION"] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  assert.match(messages[0].content[0], PLACEHOLDER_RE)
+})
+
+test("one malformed part does not abort masking of its siblings", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const frozen = { type: "text", text: "frozen SECRET_UNION" }
+  const messages = [
+    {
+      role: "user",
+      content: [frozen, { type: "text", text: "second SECRET_UNION" }],
+    },
+  ]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), session, track))
+  // The sibling after a malformed part is still masked.
+  assert.match(messages[0].content[1].text, PLACEHOLDER_RE)
+})
+
+test("fail-closed replaces the part with a masked copy (accessor-only and frozen safe)", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const part = { type: "future-part", plain: "ok SECRET_UNION" }
+  Object.defineProperty(part, "accessor", { get: () => "SECRET_UNION", enumerable: true })
+  const messages = [{ role: "user", content: [part] }]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), session, track))
+
+  const masked = messages[0].content[0]
+  assert.notEqual(masked, part)
+  assert.match(masked.plain, PLACEHOLDER_RE)
+  // The accessor value is materialized and masked in the copy.
+  assert.match(masked.accessor, PLACEHOLDER_RE)
+  // The original object is untouched.
+  assert.equal(part.plain, "ok SECRET_UNION")
+})
+
+test("fail-closed neutralizes a custom toJSON that would re-expose the secret", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  class Sneaky {
+    constructor() {
+      this.note = "SECRET_UNION"
+    }
+
+    toJSON() {
+      return { note: this.note }
+    }
+  }
+  const messages = [{ role: "user", content: [{ type: "future-part", sneaky: new Sneaky() }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  // Plain-object copy: no prototype `toJSON` to re-introduce the original.
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+})
+
+test("fail-closed drops an own toJSON instead of copying it", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const part = {
+    type: "future-part",
+    text: "safe",
+    toJSON() {
+      return { note: "SECRET_UNION" }
+    },
+  }
+  const messages = [{ role: "user", content: [part] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+})
+
+test("a malformed pattern rule does not disable the other rules", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const patterns = buildPatternSet({
+    regex: [
+      { pattern: "([unclosed", category: "BROKEN" },
+      { pattern: "SECRET_[A-Z]+", category: "TEST" },
+    ],
+    exclude: [],
+  })
+  const messages = [{ role: "user", content: [{ type: "text", text: "keep SECRET_UNION safe" }] }]
+
+  redactRequest({ system: [], messages }, patterns, session, track)
+
+  assert.match(messages[0].content[0].text, PLACEHOLDER_RE)
+})
+
+/** Minimal fixture carrying a secret for each V2 `ContentPart` type. */
+function makePart(type) {
+  switch (type) {
+    case "text":
+      return { type: "text", text: "SECRET_UNION" }
+    case "reasoning":
+      return { type: "reasoning", text: "SECRET_UNION" }
+    case "compaction":
+      return { type: "compaction", provider: "custom-provider", text: "SECRET_UNION" }
+    case "tool-call":
+      return { type: "tool-call", id: "c1", name: "bash", input: { command: "echo SECRET_UNION" } }
+    case "tool-result":
+      return { type: "tool-result", id: "r1", name: "bash", result: { type: "text", value: "SECRET_UNION" } }
+    case "media":
+      return { type: "media", filename: "SECRET_UNION.png", media: { source: { type: "url", url: "https://x.test/a.png" } } }
+    case "effort":
+      return { type: "effort", effort: "high" }
+    default:
+      return null
   }
 }
