@@ -406,12 +406,185 @@ const OMS_CONTEXT = labelContext(["OMS", "medical insurance", "insurance policy"
 const FOREIGN_PASSPORT_CONTEXT = labelContext(["foreign passport"], ["загранпаспорт", "заграничный", "паспорт гражданина"])
 const DRIVER_LICENSE_CONTEXT = labelContext(["driver", "driving license", "driving licence"], ["водительск", "вод. удост", "удостоверение водителя"])
 /**
- * Negative gate for IPv4: a dotted quad that is the right-hand side of an
- * assembly/package version attribute is a version, not an address. Anchored to
- * the text immediately before the match (see `deny_context` in `engine.js`), so
- * `Version="a.b.c.d"` / `AssemblyVersion="a.b.c.d"` are left intact.
+ * Evidence that a dotted quad is an address rather than a four-part version.
+ *
+ * A .NET four-part version (`13.0.3.3`, `8.0.11.0`) is a structurally valid IPv4
+ * address, so the octet check alone cannot separate the two: `Newtonsoft.Json
+ * 13.0.3.3` and `host 10.1.2.3` have the same shape. Precision therefore comes
+ * from the surrounding text, and the default is deliberately "leave it intact":
+ * a wrongly masked version breaks builds and tooling, while a missed bare
+ * address is recoverable by labelling it (`ip`, `server`, `host`, ...) or
+ * adding it to `patterns.keywords`.
+ *
+ * Precedence:
+ * 1. Unambiguous address structure wins: `host:port`, a CIDR suffix, a URL
+ *    authority, or a reserved range that is never a version.
+ * 2. An unambiguous version prefix (`v1.2.3.4`) wins over any label.
+ * 3. Otherwise the nearest label decides; no label at all is not enough.
  */
-const VERSION_DENY_CONTEXT = [/version\s*=\s*["']?\s*$/i]
+const IPV4_VERSION_LABELS = [
+  // No leading boundary on purpose: `version` must also match inside
+  // `AssemblyVersion` / `FileVersion` / `ProductVersion`, which `labelContext`
+  // boundaries would reject because they are glued to a preceding word.
+  /version/i,
+  ...labelContext(
+    ["build", "release", "revision", "assembly", "package", "nuget", "semver", "copyright", "targetframework"],
+    ["версия", "сборк", "пакет"],
+  ),
+]
+
+const IPV4_ADDRESS_LABELS = labelContext(
+  [
+    "ip", "ipv4", "ipv6", "address", "addr", "host", "hostname", "server", "client",
+    "remote", "local", "gateway", "dns", "subnet", "netmask", "mask", "endpoint",
+    "peer", "src", "dst", "connect", "connected", "connecting", "connection",
+    "ping", "traceroute", "nslookup", "curl", "wget", "netstat", "ssh", "telnet",
+    "firewall", "proxy", "reply",
+    // Wildcard-bind wording: `0.0.0.0` is otherwise indistinguishable from the
+    // .NET version placeholder, so these decide it (see `isReservedIpv4`).
+    "listen", "listening", "bind", "binds", "broadcast", "wildcard",
+  ],
+  ["адрес", "айпи", "шлюз", "подсеть", "маска", "сервер", "клиент", "хост", "подключени", "соединени", "пинг"],
+)
+
+/**
+ * True when the token at `index` is a segment of a dotted identifier
+ * (`Acme.Client.Core`), not a standalone word.
+ *
+ * Labels are plain words, so a namespace segment must not count. In one
+ * auto-generated API manual the heading of every page contains
+ * `Acme.Client.Core.FormDesigner.Controls`, and the word `Client` there sits
+ * within 40 chars of the numbered section title, so it would turn every version
+ * number in the document into an "address".
+ *
+ * A sentence period does not count: `host.` is followed by a space, while a
+ * namespace dot is followed by an identifier character.
+ * @param {string} text
+ * @param {number} index start of the candidate label
+ * @param {number} length length of the candidate label
+ */
+function insideDottedName(text, index, length) {
+  const isName = (ch) => ch !== undefined && /[A-Za-z0-9_]/.test(ch)
+  const left = text[index - 1] === "." && isName(text[index - 2])
+  const right = text[index + length] === "." && isName(text[index + length + 1])
+  return left || right
+}
+
+/**
+ * A sentence break between a label and a value means the label does not belong
+ * to that value: in prose (`... уникального сервера.\n\n8.18.4.1`) the nearest
+ * word of the previous sentence would otherwise "label" every number in a
+ * document. Labels apply within one phrase, so `host 1.2.3.4` and `IP: 1.2.3.4`
+ * still count, while a period or a newline in between stops the match.
+ */
+const SENTENCE_BREAK = /(?:[.!?](?=\s))|\n/
+
+/**
+ * Distance in characters from the match to the nearest label on one side of it,
+ * or Infinity when there is none. A smaller distance means stronger evidence.
+ * Labels inside a dotted identifier are ignored (see `insideDottedName`), and so
+ * are labels cut off from the value by a sentence break.
+ * @param {string} text window strictly before or strictly after the match
+ * @param {Array<string|RegExp>} labels
+ * @param {"before"|"after"} side which end of the window touches the match
+ */
+function nearestLabelDistance(text, labels, side) {
+  if (!text) return Infinity
+  const lower = text.toLowerCase()
+  let best = Infinity
+  const consider = (index, length) => {
+    if (insideDottedName(text, index, length)) return
+    const gap = side === "before" ? text.slice(index + length) : text.slice(0, index)
+    if (SENTENCE_BREAK.test(gap)) return
+    const distance = side === "before" ? text.length - (index + length) : index
+    if (distance < best) best = distance
+  }
+  for (const item of labels) {
+    if (item instanceof RegExp) {
+      const flags = item.flags.includes("g") ? item.flags : `${item.flags}g`
+      for (const m of text.matchAll(new RegExp(item.source, flags))) consider(m.index, m[0].length)
+      continue
+    }
+    const needle = String(item).toLowerCase()
+    if (!needle) continue
+    for (let at = lower.indexOf(needle); at !== -1; at = lower.indexOf(needle, at + 1)) consider(at, needle.length)
+  }
+  return best
+}
+
+/**
+ * Ranges that are addresses by construction and never four-part versions.
+ * `10.0.0.0/8` is intentionally absent: with .NET 10 released, `10.x.y.z` is a
+ * plausible assembly version, so it needs a label just like a bare public
+ * address.
+ *
+ * The all-zero and all-ones values are absent for a different reason: .NET uses
+ * `0.0.0.0` as a version placeholder (`AssemblyVersion 0.0.0.0`,
+ * `<bindingRedirect oldVersion="0.0.0.0-5.0.0.2">`), so it is only an address
+ * when a label says so. It also carries no information worth protecting, which
+ * is the same call made for the IPv6 all-zero shorthand.
+ * @param {string} value
+ */
+function isReservedIpv4(value) {
+  const [a, b] = String(value).split(".").map((part) => Number(part))
+  if (a === 127) return true // loopback 127.0.0.0/8
+  if (a === 169 && b === 254) return true // link-local 169.254.0.0/16
+  if (a === 192 && b === 168) return true // private 192.168.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true // private 172.16.0.0/12
+  if (a >= 224 && a <= 239) return true // multicast 224.0.0.0/4
+  if (a === 100 && b >= 64 && b <= 127) return true // carrier-grade NAT 100.64.0.0/10
+  return false
+}
+
+/**
+ * Positive gate for the `ipv4` rule: true only when the value is confidently an
+ * address (see `IPV4_VERSION_LABELS` above for the reasoning).
+ * @param {{ text: string, start: number, end: number, original: string }} match
+ */
+function confirmIpv4({ text, start, end, original }) {
+  const before = text.slice(Math.max(0, start - 64), start)
+  const after = text.slice(end, Math.min(text.length, end + 64))
+
+  // 0. A version range (`oldVersion="0.0.0.0-5.0.0.2"`) is not an address on
+  // either side. Checked first because `0.0.0.0` is the lower bound of nearly
+  // every `bindingRedirect`, and its own label gate would otherwise decide it.
+  const quad = String.raw`\d{1,3}(?:\.\d{1,3}){3}`
+  if (new RegExp(String.raw`^-${quad}(?![\d.])`).test(after)) return false
+  if (new RegExp(String.raw`(?<![\d.])${quad}-$`).test(before)) return false
+
+  // 1. Unambiguous address structure.
+  const port = /^:(\d{1,5})(?!\d)/.exec(after)
+  if (port) {
+    const value = Number(port[1])
+    if (value >= 1 && value <= 65535) return true
+  }
+  const cidr = /^\/(\d{1,2})(?![\d.])/.exec(after)
+  if (cidr && Number(cidr[1]) <= 32) return true
+  if (/[a-z][a-z0-9+.-]*:\/\/[^\s/]*$/i.test(before)) return true
+  if (isReservedIpv4(original)) return true
+
+  // 2. Unambiguous version structure.
+  if (/(?<![A-Za-z0-9_])[vV]$/.test(before)) return false
+  // A dotted identifier introduced by a colon is a value being named, not an
+  // address: `[Client] Acme.WebPortal.Shared : 1.2.3.0`, `Package : 1.2.3.4`.
+  if (/[A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)+[\s,]*:[\s,]*$/.test(before)) return false
+
+  // 3. Nearest label decides; a tie goes to "version" (the safer answer).
+  // A label before the value is the normal shape (`host 10.0.0.1`); one after it
+  // is weaker (`10.0.0.1 (host)`), and in prose a heading word can sit far to the
+  // right without referring to the value at all, so only a close one counts.
+  const versionDistance = Math.min(
+    nearestLabelDistance(before, IPV4_VERSION_LABELS, "before"),
+    nearestLabelDistance(after, IPV4_VERSION_LABELS, "after"),
+  )
+  const afterAddress = nearestLabelDistance(after, IPV4_ADDRESS_LABELS, "after")
+  const addressDistance = Math.min(
+    nearestLabelDistance(before, IPV4_ADDRESS_LABELS, "before"),
+    afterAddress <= 16 ? afterAddress : Infinity,
+  )
+  if (addressDistance === Infinity) return false
+  return addressDistance < versionDistance && addressDistance <= 40
+}
 
 /**
  * Built-in rules: ported from VibeGuard's builtin rules (with JS compatibility
@@ -457,7 +630,9 @@ const BUILTIN = new Map([
       flags: "",
       category: "IPV4",
       validate: ipv4,
-      denyContext: VERSION_DENY_CONTEXT,
+      // A four-part .NET version is a valid dotted quad, so the decision moves
+      // to the surrounding text: mask only with positive evidence of an address.
+      confirm: confirmIpv4,
     },
   ],
   [
@@ -826,6 +1001,7 @@ export function buildPatternSet(patterns) {
         validate: typeof rule.validate === "function" ? rule.validate : undefined,
         context,
         denyContext,
+        confirm: typeof rule.confirm === "function" ? rule.confirm : undefined,
         // Context-gated rules win when two rules compete for the same span.
         priority: context ? 1 : 0,
       })

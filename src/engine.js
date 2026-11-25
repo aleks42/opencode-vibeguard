@@ -76,7 +76,7 @@ function matchesContext(context, window) {
  * Design matches VibeGuard's redact engine: handles overlapping matches so that
  * placeholders are never split apart.
  * @param {string} input
- * @param {{ keywords: Array<{value:string,category:string}>, regex: Array<{pattern:string,flags:string,category:string,validate?:(v:string)=>boolean,context?:Array<string|RegExp>,denyContext?:Array<string|RegExp>,priority?:number}>, exclude: Array<RegExp>, contextWindow?: number }} patterns
+ * @param {{ keywords: Array<{value:string,category:string}>, regex: Array<{pattern:string,flags:string,category:string,validate?:(v:string)=>boolean,context?:Array<string|RegExp>,denyContext?:Array<string|RegExp>,confirm?:(m:{text:string,start:number,end:number,original:string})=>boolean,priority?:number}>, exclude: Array<RegExp>, contextWindow?: number }} patterns
  * @param {{ prefix?: string, getOrCreatePlaceholder(original: string, category: string): string }} session
  * @param {(match: { category: string, placeholder: string, start: number, end: number, original: string }) => void} [onMatch] optional match collector; `original` is the real replaced value (for DEBUG logging)
  */
@@ -145,7 +145,11 @@ export function redactText(input, patterns, session, onMatch) {
       // Context-gated types: require a label within the window around the match;
       // negative gates (`denyContext`) drop the match when a label appears in the
       // text immediately before it (used e.g. to suppress `Version="a.b.c.d"`).
-      if (rule.context || rule.denyContext) {
+      // `confirm` gets the whole text plus the match span, so it can weigh the
+      // labels on both sides (used by ipv4 to tell an address from a version).
+      if (rule.confirm) {
+        if (!rule.confirm({ text, start, end, original })) continue
+      } else if (rule.context || rule.denyContext) {
         const from = Math.max(0, start - windowSize)
         if (rule.context) {
           const to = Math.min(text.length, end + windowSize)

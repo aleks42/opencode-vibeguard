@@ -137,7 +137,7 @@ All of the following built-ins are always active:
 | `phone` | phone numbers (`+` international without label; national grouped, raw `7`/`8` + 10 digits, or pure 10 digits with label) | structural | national only |
 | `china_id` | Chinese ID numbers | - | no |
 | `uuid` | UUIDs | - | no |
-| `ipv4` | IPv4 addresses | structural (octets 0-255) | no (suppressed next to version labels) |
+| `ipv4` | IPv4 addresses | structural (octets 0-255) + address evidence | no (needs an address label unless the value is structurally unambiguous) |
 | `mac` | MAC addresses | - | no |
 | `snils` | Russian SNILS (formatted `xxx-xxx-xxx xx`, or raw 11 digits with label) | checksum | raw 11-digit only |
 | `inn` | Russian INN (10- and 12-digit) | checksum | 10-digit only |
@@ -162,7 +162,15 @@ All of the following built-ins are always active:
 
 Checksum types use intentionally broad regexes; precision comes from the validator, so only values passing the checksum are redacted. Types marked "context label required" additionally need one of their labels (e.g. `INN`, `OGRN`, `passport`) to appear within `patterns.context_window` characters of the match (default `30`, override with `patterns.context_window`). When two rules match the same span, the context-gated rule wins.
 
-`ipv4` is validated structurally: four octets, each in the `0-255` range and written without leading zeros. It also has boundaries, so it never matches inside a longer numeric or dotted run (e.g. `a.b.c.d24`), and a negative "version" gate suppresses values that are the right-hand side of a version attribute (`Version="a.b.c.d"`, `AssemblyVersion="a.b.c.d"`, `FileVersion = "a.b.c.d"`).
+`ipv4` is validated structurally: four octets, each in the `0-255` range and written without leading zeros. It also has boundaries, so it never matches inside a longer numeric or dotted run (e.g. `a.b.c.d24`). A four-part .NET assembly version (`13.0.3.3`, `8.0.11.0`) is a *structurally valid* address, so the octets alone cannot separate the two and precision comes from the surrounding text. The rule masks a quad only with positive evidence:
+
+- **Unambiguous address structure** — a `host:port` suffix, a `/24`-style CIDR suffix, a URL authority (`http://1.2.3.4/…`), or a reserved range that is never a version: loopback `127/8`, link-local `169.254/16`, private `192.168/16` and `172.16-31/12`, multicast `224-239/4`, CGNAT `100.64-127/10`.
+- **Address label** — `ip`, `address`, `host`, `server`, `client`, `gateway`, `subnet`, `src`/`dst`, `ping`, `netstat`, `listen`/`bind`, … near the value. A label only counts when it is in the same phrase: a sentence break (`.` or a newline) between the label and the value stops it, and a word that is merely a segment of a dotted identifier (`Acme.**Client**.Core`) is not a label.
+- Everything else is **left intact**: `AssemblyVersion 10.0.19041.1`, `Version=…`, `FileVersion`, `ProductVersion`, `Newtonsoft.Json 13.0.3.3`, `Microsoft.NETCore.App 8.0.11.0`, `v1.2.3.4`, a bare `13.0.3.3` with no label at all, and any version range (`oldVersion="0.0.0.0-5.0.0.2"`).
+
+`0.0.0.0` and `255.255.255.255` are *not* in the reserved list: .NET uses `0.0.0.0` as a version placeholder (`AssemblyVersion 0.0.0.0`, and it is the lower bound of nearly every `bindingRedirect` in an `app.config`), so it needs a label like any other ambiguous quad. `listening on 0.0.0.0` is masked; `AssemblyVersion 0.0.0.0` is not.
+
+This is a deliberate tradeoff: a wrongly masked version breaks builds and tooling, whereas a missed bare address can be recovered by labelling it or adding it to `patterns.keywords`. A version label nearby (e.g. `version`) beats a farther address label, and an address label beats nothing.
 
 ### Exclusions
 
