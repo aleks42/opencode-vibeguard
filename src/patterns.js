@@ -513,6 +513,41 @@ function nearestLabelDistance(text, labels, side) {
 }
 
 /**
+ * Evidence that a colon-run is an IPv6 address rather than a program construct.
+ *
+ * The bare compression marker (`::`) passes the structural validator on its own,
+ * because the all-zero address may be written exactly that way. In code it is
+ * almost never an address: it opens an MSBuild comment (`Include=":: do not
+ * edit"`, which leaves the whole `.targets` file invalid once masked), separates
+ * a C++/C# scope (`std::string`), or splits a YAML/JSON/`mysql://` token. A label
+ * check is not enough here — in `<AcmeVarsLine Include=":: Acme Client and
+ * SDK"/>` the word `Client` after the marker would pass as an address label.
+ *
+ * Hence the rule is positive and narrow: a real address always carries at least
+ * one hex digit (`2001:db8::5`, `::1`, `fe80::`), so a value with
+ * none is accepted only when something structural proves it (brackets, a CIDR
+ * suffix, a URL authority). The one casualty is the all-zero address written as
+ * `::`, which carries no information to protect anyway. A port suffix is not
+ * listed because it can never be the deciding factor: `::1:8080` is matched
+ * whole, hex digits included, so the digit test already accepts it.
+ *
+ * @param {{ text: string, start: number, end: number, original: string }} match
+ */
+function confirmIpv6({ text, start, end, original }) {
+  const before = text.slice(Math.max(0, start - 64), start)
+  const after = text.slice(end, Math.min(text.length, end + 64))
+
+  // Unambiguous address structure.
+  if (before.endsWith("[") && after.startsWith("]")) return true
+  const cidr = /^\/(\d{1,3})(?!\d)/.exec(after)
+  if (cidr && Number(cidr[1]) <= 128) return true
+  if (/[a-z][a-z0-9+.-]*:\/\/[^\s/]*$/i.test(before)) return true
+
+  // Any hex digit makes it a real address; without one it is a separator.
+  return /[0-9A-Fa-f]/.test(String(original))
+}
+
+/**
  * Ranges that are addresses by construction and never four-part versions.
  * `10.0.0.0/8` is intentionally absent: with .NET 10 released, `10.x.y.z` is a
  * plausible assembly version, so it needs a label just like a bare public
@@ -869,6 +904,9 @@ const BUILTIN = new Map([
       flags: "",
       category: "IPV6",
       validate: ipv6,
+      // `::` is a structurally valid address (the all-zero shorthand), but
+      // in code and prose it opens a comment or a scope; require evidence.
+      confirm: confirmIpv6,
     },
   ],
   [

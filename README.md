@@ -158,7 +158,7 @@ All of the following built-ins are always active:
 | `organization` | Organization names (`ООО "Ромашка"`, `АО «Газпром»`, `LLC "Acme"`, `Acme Inc.`, `Total S.A.`) and (`в/ч 12345`) | - | no (the legal form is the gate) |
 | `card` | Payment cards (Visa/MasterCard/Mir/Amex/JCB/Diners/Discover) | Luhn + IIN | no |
 | `imei` | IMEI device identifiers | Luhn | no |
-| `ipv6` | IPv6 addresses | structural | no |
+| `ipv6` | IPv6 addresses | structural + one hex digit (or a bracket/CIDR/URL) | no |
 
 Checksum types use intentionally broad regexes; precision comes from the validator, so only values passing the checksum are redacted. Types marked "context label required" additionally need one of their labels (e.g. `INN`, `OGRN`, `passport`) to appear within `patterns.context_window` characters of the match (default `30`, override with `patterns.context_window`). When two rules match the same span, the context-gated rule wins.
 
@@ -171,6 +171,8 @@ Checksum types use intentionally broad regexes; precision comes from the validat
 `0.0.0.0` and `255.255.255.255` are *not* in the reserved list: .NET uses `0.0.0.0` as a version placeholder (`AssemblyVersion 0.0.0.0`, and it is the lower bound of nearly every `bindingRedirect` in an `app.config`), so it needs a label like any other ambiguous quad. `listening on 0.0.0.0` is masked; `AssemblyVersion 0.0.0.0` is not.
 
 This is a deliberate tradeoff: a wrongly masked version breaks builds and tooling, whereas a missed bare address can be recovered by labelling it or adding it to `patterns.keywords`. A version label nearby (e.g. `version`) beats a farther address label, and an address label beats nothing.
+
+`ipv6` has the same problem from the other side: the bare compression marker (`::`) is a structurally valid IPv6 address (the all-zero shorthand), so in code and prose it was masked wherever it appeared — an MSBuild comment (`<AcmeVarsLine Include=":: Acme Client and SDK"/>`) turned a generated `.targets` file into invalid XML, and scope operators (`std::string`), YAML separators and log timestamps were hit too. The rule therefore requires **at least one hex digit** in the value, which every real compressed address has (`::1`, `fe80::`, `2001:db8::5`). A value with no hex digit is still masked when the structure proves it: a bracketed literal (`[::]`), a CIDR suffix (`::/64`), or a URL authority (`http://::/`). An address *label* is deliberately not accepted as evidence here — `Client` follows the marker in that MSBuild line, so a label gate would re-introduce the bug. The all-zero address written as a bare `::` is left intact; it carries no information worth protecting.
 
 ### Exclusions
 
