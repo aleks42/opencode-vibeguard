@@ -241,6 +241,46 @@ test("round-trips a secret through redact then restore", () => {
   assert.equal(args.command, "echo use SECRET_PAPA now")
 })
 
+/** Freeze an object graph the way opencode V2 hands tool arguments to hooks (immer). */
+function deepFreeze(value) {
+  if (value && typeof value === "object") {
+    Object.freeze(value)
+    for (const child of Object.values(value)) deepFreeze(child)
+  }
+  return value
+}
+
+test("restoreToolInput does not throw on frozen tool arguments", () => {
+  // Regression: the hook wrote into the frozen args V2 supplies, so every call
+  // failed with "Cannot assign to read only property" before the tool ran.
+  const session = makeSession()
+  const args = deepFreeze({ questions: [{ question: "hi", header: "H", options: [{ label: "a" }] }] })
+
+  assert.doesNotThrow(() => restoreToolInput(args, session))
+})
+
+test("restores a placeholder inside frozen tool arguments into a copy", () => {
+  const session = makeSession()
+  const placeholder = session.getOrCreatePlaceholder("SECRET_QUIET", "TEST")
+  const args = deepFreeze({ path: "x.txt", nested: { list: [placeholder] } })
+
+  const out = restoreToolInput(args, session)
+
+  // The original stays frozen and untouched; the restored copy carries the value.
+  assert.equal(args.nested.list[0], placeholder)
+  assert.notEqual(out, args)
+  assert.equal(out.nested.list[0], "SECRET_QUIET")
+  assert.equal(out.path, "x.txt")
+})
+
+test("frozen args keep their identity when nothing needs restoring", () => {
+  const session = makeSession()
+  const args = deepFreeze({ path: "x.txt", count: 3 })
+
+  // No gratuitous copies: an untouched input is returned as-is.
+  assert.equal(restoreToolInput(args, session), args)
+})
+
 /**
  * Contract test for the V2 `ContentPart` union (see `@opencode/ai` schema/messages):
  *   text | media | tool-call | tool-result | reasoning | compaction | effort

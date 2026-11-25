@@ -301,10 +301,11 @@ export function redactRequest(request, patterns, session, track) {
 /**
  * Restore placeholders in tool arguments before local execution.
  * Mirrors the V1 behaviour: only strings and containers thereof are walked.
- * @returns the input to use downstream (identical object for object inputs, a new string for string inputs)
+ * @returns the input to use downstream: a new string for string inputs, the same
+ * object when nothing changed, or a restored copy when the input is frozen.
  */
 export function restoreToolInput(input, session, onRestore) {
   if (typeof input === "string") return input ? restoreText(input, session, onRestore) : input
-  if (input && typeof input === "object") restoreDeep(input, session, onRestore)
+  if (input && typeof input === "object") return restoreDeep(input, session, onRestore)
   return input
 }
