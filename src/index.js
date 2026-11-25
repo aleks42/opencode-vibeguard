@@ -5,24 +5,21 @@ import { createLogger } from "./log.js"
 import { redactRequest, restoreToolInput } from "./targets.js"
 
 /**
- * OpenCode plugin entrypoint (V2 plugin API).
+ * OpenCode V2 entrypoint for VibeGuard secret masking.
  *
  * Outbound direction (redaction) runs on every request that carries the
  * transcript, so the provider never receives real secrets:
- * - `session.hook("context")`    — the agent loop
- * - `session.hook("compaction")` — history summarization
- * - `session.hook("generate")`   — auxiliary generation
- * - `session.hook("title")`      — session titles
+ *   - `session.hook("context")`     — the agent loop
+ *   - `session.hook("compaction")`  — history summarization
+ *   - `session.hook("generate")`    — auxiliary generation
+ *   - `session.hook("title")`       — session titles
  *
  * Inbound direction (restoration) runs before a tool is executed locally, so the
  * tool receives real values while the transcript keeps only placeholders:
- * - `tool.hook("execute.before")`
+ *   - `tool.hook("execute.before")`
  *
- * V2 registers each transcript hook kind explicitly; there is no single
- * "all requests" hook, and the request payload is redacted in place.
- *
- * NOTE: V2 has no equivalent of V1's `experimental.text.complete`, so
- * placeholders are not restored in the assistant's visible response text.
+ * Known V1 regression: OpenCode V2 has no `experimental.text.complete` equivalent,
+ * so placeholders are NOT restored in the assistant's visible response text.
  *
  * NOTE: to reduce the risk of misuse, this plugin is a no-op when no config file
  * is found or `enabled=false`.
