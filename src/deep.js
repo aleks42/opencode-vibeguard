@@ -38,6 +38,174 @@ function copyArray(node) {
 }
 
 /**
+ * Point back-references at the masked copies.
+ *
+ * A cyclic payload (`a.self = a`, or `a.b.back = a`) that had to be copied keeps
+ * `copy.self === original` / `b.back === original`, so the masked copy is safe on
+ * the wire but the graph still reaches the plaintext through the cycle. Every
+ * position of the original that was walked in place already maps to the copy
+ * through `copies`; this pass rewrites the remaining references.
+ *
+ * A reference held by a container that rejects the write is left alone: such a
+ * cyclic payload cannot be serialized to the provider (`JSON.stringify` throws on
+ * any cycle), so it never reaches the wire.
+ */
+function relinkCopies(root, copies) {
+  const seen = new Set()
+  const visit = (node) => {
+    if (!node || typeof node !== "object" || seen.has(node)) return
+    seen.add(node)
+    let keys
+    try {
+      keys = Object.keys(node)
+    } catch {
+      return
+    }
+    for (const key of keys) {
+      let value
+      try {
+        value = node[key]
+      } catch {
+        continue
+      }
+      if (value && typeof value === "object") {
+        const copy = copies.get(value)
+        if (copy !== undefined && copy !== value) {
+          try {
+            node[key] = copy
+            visit(copy)
+            continue
+          } catch {
+            // A sealed container that holds the back-reference: nothing can be
+            // written, and the cycle itself keeps it off the wire.
+          }
+        }
+      }
+      visit(value)
+    }
+  }
+  visit(root)
+  return root
+}
+
+/**
+ * Rename one own enumerable key, keeping its value.
+ *
+ * A rename is assign + `delete`, so it cannot go through the usual in-place
+ * `set` helper: the old name has to disappear. A frozen or non-extensible
+ * container rejects the write, so it is copied instead (prototype preserved).
+ * When the new name already exists the value is dropped: the masked name wins,
+ * because keeping the original key would keep the secret.
+ *
+ * Returns the container callers should use.
+ */
+function renameKey(container, key, nextKey, value) {
+  // Assign before deleting: if the write is rejected, the original key is still
+  // there and the copy path below fixes both in one step. Deleting first would
+  // lose the value when the assignment then throws.
+  try {
+    if (!Object.prototype.hasOwnProperty.call(container, nextKey)) container[nextKey] = value
+    delete container[key]
+    return container
+  } catch {
+    // Frozen/sealed or otherwise unwritable: fall through to the copy path.
+  }
+  let copy
+  try {
+    if (Array.isArray(container)) {
+      copy = copyArray(container)
+    } else {
+      const proto = Object.getPrototypeOf(container)
+      copy = proto === Object.prototype || proto === null ? { ...container } : Object.assign(Object.create(proto), container)
+    }
+  } catch {
+    return container
+  }
+  try {
+    delete copy[key]
+  } catch {
+    // Non-configurable even on the copy: nothing more can be done, and the
+    // remaining keys are still processed.
+  }
+  if (!Object.prototype.hasOwnProperty.call(copy, nextKey)) copy[nextKey] = value
+  return copy
+}
+
+function maskKeyName(key, patterns, session, onMatch) {
+  if (typeof key !== "string" || !key) return key
+  return redactText(key, patterns, session, onMatch).text
+}
+
+/**
+ * Mask secret-shaped substrings inside object *keys*.
+ *
+ * A key is data too: a tool call can carry a customer id as
+ * `args["<id>"]`, and an unknown part can carry any field name. Keys go through
+ * the same `redactText` rules, exclusions and placeholder reuse as values, and
+ * `restoreKeys` reverses this exactly.
+ *
+ * `collect` is an optional `(field) => collector` factory, matching the value
+ * walk. `skip` is an optional `(key, value) => boolean` predicate for keys that
+ * are protocol identity at this level (kept verbatim only while the value is a
+ * scalar). Returns `node` when nothing changed, otherwise the container with the
+ * renamed keys (a mutable copy when a rename is rejected).
+ */
+export function maskKeys(node, patterns, session, collect, pathPrefix = "", skip) {
+  if (!node || typeof node !== "object") return node
+  let keys
+  try {
+    keys = Object.keys(node)
+  } catch {
+    return node
+  }
+  let out = node
+  for (const key of keys) {
+    let value
+    try {
+      value = out[key]
+    } catch {
+      continue
+    }
+    if (typeof skip === "function" && skip(key, value)) continue
+    const path = childPath(pathPrefix, key)
+    const nextKey = maskKeyName(key, patterns, session, collect ? collect(path) : undefined)
+    if (nextKey === key) continue
+    out = renameKey(out, key, nextKey, value)
+  }
+  return out
+}
+
+/**
+ * Restore placeholders inside object keys. Symmetric with `maskKeys`.
+ *
+ * @returns the container callers should use (a copy when it had to be renamed
+ * and the original rejected the write)
+ */
+function restoreKeys(node, session, onRestore, pathPrefix = "") {
+  if (!node || typeof node !== "object") return node
+  let keys
+  try {
+    keys = Object.keys(node)
+  } catch {
+    return node
+  }
+  let out = node
+  for (const key of keys) {
+    let value
+    try {
+      value = out[key]
+    } catch {
+      continue
+    }
+    const path = childPath(pathPrefix, key)
+    const nextKey = restoreText(key, session, typeof onRestore === "function" ? (restored) => onRestore({ ...restored, field: path }) : undefined)
+    if (nextKey === key) continue
+    out = renameKey(out, key, nextKey, value)
+  }
+  return out
+}
+
+/**
  * Deep-walk a tool-args object and restore placeholders to original values in
  * every string.
  * - Only walks Array / PlainObject
@@ -137,6 +305,12 @@ export function restoreDeep(value, session, onRestore, pathPrefix = "") {
       if (typeof v === "string" || (v && typeof v === "object")) visit(key, v, path)
     }
 
+    // Keys are restored last: the value walk may have produced a copy, and the
+    // rename has to land in whichever container is current. `maskKeys` masked a
+    // key that carried a secret, so a tool would otherwise receive a placeholder
+    // as an argument name.
+    out = restoreKeys(out, session, onRestore, nodePath)
+
     copies.set(node, out)
     return out
   }
@@ -157,33 +331,60 @@ export function restoreDeep(value, session, onRestore, pathPrefix = "") {
  */
 export function redactDeep(value, patterns, session, onMatch, pathPrefix = "") {
   const seen = new WeakSet()
+  // Masked copies produced for containers that reject a key rename. Tracked so a
+  // container referenced twice (a shared config object in tool args) is masked at
+  // its second position too, instead of handing the original back.
+  const copies = new WeakMap()
   const collect = (field) =>
     typeof onMatch === "function" ? (match) => onMatch({ ...match, field }) : undefined
 
   const walk = (node, nodePath) => {
-    if (!node || typeof node !== "object") return
-    if (seen.has(node)) return
+    if (!node || typeof node !== "object") return node
+    if (seen.has(node)) return copies.get(node) ?? node
     seen.add(node)
 
     if (Array.isArray(node)) {
       for (let i = 0; i < node.length; i++) {
         const v = node[i]
         const path = indexPath(nodePath, i)
-        if (typeof v === "string") node[i] = redactText(v, patterns, session, collect(path)).text
-        if (v && typeof v === "object") walk(v, path)
+        if (typeof v === "string") {
+          node[i] = redactText(v, patterns, session, collect(path)).text
+        } else if (v && typeof v === "object") {
+          // A nested container may come back as a masked copy (a sealed or frozen
+          // one rejects a key rename), so the result must be written back;
+          // discarding it would leave the original secret in place.
+          const next = walk(v, path)
+          if (next !== v) node[i] = next
+        }
       }
-      return
+      return node
     }
 
-    if (!isPlainObject(node)) return
+    if (!isPlainObject(node)) return node
 
     for (const key of Object.keys(node)) {
       const v = node[key]
       const path = childPath(nodePath, key)
-      if (typeof v === "string") node[key] = redactText(v, patterns, session, collect(path)).text
-      if (v && typeof v === "object") walk(v, path)
+      if (typeof v === "string") {
+        node[key] = redactText(v, patterns, session, collect(path)).text
+      } else if (v && typeof v === "object") {
+        const next = walk(v, path)
+        if (next !== v) node[key] = next
+      }
     }
+
+    // A secret can be an object *key* as well as a value (`args["<customer
+    // id>"]`). The walk above only rewrites values, so keys are masked last.
+    // `maskKeys` deletes and re-assigns, which a plain writable object accepts;
+    // if a hostile container rejects it, the copy it returns is propagated.
+    const out = maskKeys(node, patterns, session, collect, nodePath)
+    if (out !== node) copies.set(node, out)
+    return out
   }
 
-  walk(value, pathPrefix)
+  const masked = walk(value, pathPrefix)
+  // A cycle through a copied container still points at the original, which keeps
+  // the plaintext key. Rewrite those back-references once the whole graph has
+  // been walked (a copy may only be produced after the reference was visited).
+  return relinkCopies(masked, copies)
 }

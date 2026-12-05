@@ -1,5 +1,5 @@
 import { redactText } from "./engine.js"
-import { redactDeep, restoreDeep } from "./deep.js"
+import { maskKeys, redactDeep, restoreDeep } from "./deep.js"
 import { restoreText } from "./restore.js"
 import { types } from "node:util"
 
@@ -256,8 +256,9 @@ function redactValue(value, patterns, session, onMatch, pathPrefix) {
     // instead of passing the original through.
     return maskUnknownValue(value, patterns, session, collectUnknown(onMatch), pathPrefix, new Map(), 0, false)
   }
-  redactDeep(value, patterns, session, onMatch, pathPrefix)
-  return value
+  // `redactDeep` masks values in place and keys by copy-on-write; a hostile
+  // container that rejects a key rename is returned as a masked copy.
+  return redactDeep(value, patterns, session, onMatch, pathPrefix)
 }
 
 /**
@@ -399,10 +400,14 @@ function redactToolResult(result, patterns, session, onMatch, pathPrefix) {
         continue
       }
       // Mask every string field, not a fixed whitelist: an unexpected key is
-      // still data from the tool and may hold the real value.
+      // still data from the tool and may hold the real value. `type` is the
+      // entry discriminator, not payload: it decides how the entry is read, so
+      // its value stays verbatim (a rule matching the word "text" must not turn
+      // a text entry into an unknown one).
       for (const key of Object.keys(entry)) {
         const item = entry[key]
         if (typeof item === "string" && item) {
+          if (key === "type") continue
           entry[key] = redactText(item, patterns, session, collect(onMatch, `${pathPrefix}[${i}].${key}`)).text
         } else if (isCallable(item)) {
           entry[key] = null
@@ -410,32 +415,60 @@ function redactToolResult(result, patterns, session, onMatch, pathPrefix) {
           entry[key] = redactValue(item, patterns, session, onMatch, `${pathPrefix}[${i}].${key}`)
         }
       }
+      // The key itself is data from the tool as well (`{ "<secret>": … }`).
+      // The `content` entry shape is `{ type, text, uri?, name? }`: those field
+      // names are structure, so a rule matching them must not rename them.
+      value[i] = maskKeys(
+        entry,
+        patterns,
+        session,
+        (field) => collect(onMatch, field),
+        `${pathPrefix}[${i}]`,
+        (key) => CONTENT_ENTRY_KEYS.has(key),
+      )
     }
-    return result
+    // The result wrapper may carry text outside `value` too, exactly like the
+    // `json`/`text`/`error` shapes below.
+    return redactResultExtras(result, patterns, session, onMatch, pathPrefix)
   }
 
   if (result.type === "json" || result.type === "text" || result.type === "error") {
     result.value = redactValue(value, patterns, session, onMatch, pathPrefix)
-    // A known shape may still carry text outside `value` (e.g. a `text` result
-    // that uses a `text` field, or an extra key). Mask every remaining string
-    // field except the discriminator.
-    for (const key of Object.keys(result)) {
-      if (key === "type" || key === "value") continue
-      const item = result[key]
-      if (typeof item === "string" && item) {
-        result[key] = redactText(item, patterns, session, collect(onMatch, `${pathPrefix}.${key}`)).text
-      } else if (isCallable(item)) {
-        result[key] = null
-      } else if (item && typeof item === "object") {
-        result[key] = redactValue(item, patterns, session, onMatch, `${pathPrefix}.${key}`)
-      }
-    }
-    return result
+    return redactResultExtras(result, patterns, session, onMatch, pathPrefix)
   }
 
   // Unknown or malformed shape: mask the whole thing rather than guess.
   return maskUnknownValue(result, patterns, session, collectUnknown(onMatch), pathPrefix, new Map(), 0, false)
 }
+
+/**
+ * Mask every field of a known `tool-result` shape other than `type`/`value`.
+ *
+ * A known shape is not a closed shape: a `content` result can carry an extra
+ * field, and an unknown key is still data from the tool. `type` is the
+ * discriminator and keeps its name; everything else, including the key itself,
+ * is masked.
+ */
+function redactResultExtras(result, patterns, session, onMatch, pathPrefix) {
+  for (const key of Object.keys(result)) {
+    if (key === "type" || key === "value") continue
+    const item = result[key]
+    if (typeof item === "string" && item) {
+      result[key] = redactText(item, patterns, session, collect(onMatch, `${pathPrefix}.${key}`)).text
+    } else if (isCallable(item)) {
+      result[key] = null
+    } else if (item && typeof item === "object") {
+      result[key] = redactValue(item, patterns, session, onMatch, `${pathPrefix}.${key}`)
+    }
+  }
+  return maskKeys(result, patterns, session, (field) => collect(onMatch, field), pathPrefix, (key) => RESULT_SHAPE_KEYS.has(key))
+}
+
+/** `content` result entry fields that carry structure, not payload. */
+const CONTENT_ENTRY_KEYS = new Set(["type", "text", "uri", "name", "mimeType", "mediaType"])
+
+/** Known `tool-result` fields that carry structure: `type` is the discriminator, `value` the payload. */
+const RESULT_SHAPE_KEYS = new Set(["type", "value"])
 
 /**
  * Field names that carry protocol identity rather than free-form text. Even
@@ -553,7 +586,17 @@ function maskUnknownValue(value, patterns, session, track, path, cache, depth, r
     }
     out[key] = maskUnknownValue(item, patterns, session, track, `${path}.${key}`, cache, depth + 1, false)
   }
-  return out
+  // Keys are payload here as well: an unknown part or a tool payload can carry a
+  // secret as a field name. `IDENTIFIER_KEYS` stay verbatim only at the part
+  // root, exactly like their scalar values.
+  return maskKeys(
+    out,
+    patterns,
+    session,
+    (field) => track("unknown", { at: field }),
+    path,
+    root ? (key, item) => IDENTIFIER_KEYS.has(key) && (item === null || typeof item !== "object") : undefined,
+  )
 }
 
 /**
@@ -607,7 +650,22 @@ function redactRemainingFields(part, handled, patterns, session, track, at) {
       if (masked !== item) write(key, masked)
     }
   }
-  return out
+  // Field names are payload as well. Protocol identity stays verbatim only while
+  // its value is a scalar, the same rule the values obey above. Handled fields
+  // (`text`/`input`/`result`) and `toJSON` keep their name unconditionally: the
+  // branch has already masked their value, and renaming the main field would
+  // break the part shape.
+  return maskKeys(
+    out,
+    patterns,
+    session,
+    (field) => track("unknown", { at: field }),
+    at,
+    (key, item) =>
+      handled.has(key) ||
+      key === "toJSON" ||
+      (IDENTIFIER_KEYS.has(key) && (item === null || typeof item !== "object")),
+  )
 }
 
 /**
@@ -746,7 +804,22 @@ function redactMessageFields(message, patterns, session, track, at) {
       if (masked !== item) write(key, masked)
     }
   }
-  return out
+  // A message key is payload too (`providerMetadata`, `error`, or any field a
+  // newer revision adds). Identity keys are kept while their value is scalar,
+  // and `content`/`toJSON` keep their name unconditionally: `content` is the
+  // message body the branch above already masked, so renaming it would drop the
+  // whole message from the wire shape.
+  return maskKeys(
+    out,
+    patterns,
+    session,
+    (field) => track("message", { at: field }),
+    at,
+    (key, item) =>
+      key === "content" ||
+      key === "toJSON" ||
+      (IDENTIFIER_KEYS.has(key) && (item === null || typeof item !== "object")),
+  )
 }
 
 /** Fields a `text`/`reasoning`/`compaction` branch has already masked itself. */
