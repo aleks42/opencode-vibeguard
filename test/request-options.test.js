@@ -1,0 +1,757 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+
+import { buildPatternSet } from "../src/patterns.js"
+import { PlaceholderSession } from "../src/session.js"
+import { redactRequest, restoreToolInput } from "../src/targets.js"
+
+const PLACEHOLDER_RE = /__VG_TEST_[0-9a-f]{12}__/
+
+function makePatterns() {
+  return buildPatternSet({
+    regex: [{ pattern: "SECRET_[A-Z]+", category: "TEST" }],
+    exclude: [],
+  })
+}
+
+function makeSession() {
+  return new PlaceholderSession({ prefix: "__VG_", ttlMs: 60_000, maxMappings: 100 })
+}
+
+function makeTrack() {
+  const matches = []
+  const track = (source, base) => (match) => matches.push({ source, ...base, ...match })
+  return { matches, track }
+}
+
+/** Freeze an object graph the way opencode V2 supplies immer-shaped state. */
+function deepFreeze(value) {
+  if (value && typeof value === "object") {
+    Object.freeze(value)
+    for (const child of Object.values(value)) deepFreeze(child)
+  }
+  return value
+}
+
+test("options object: secret value and secret key are masked, other keys kept", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = {
+    system: [],
+    messages: [],
+    options: { SECRET_KEYONE: "value", apiToken: "SECRET_TOKENONE", region: "eu" },
+  }
+
+  redactRequest(request, makePatterns(), session, track)
+
+  const keys = Object.keys(request.options)
+  assert.equal(keys.length, 3)
+  assert.equal(keys.includes("SECRET_KEYONE"), false)
+  const maskedKey = keys.find((k) => k.startsWith("__VG_"))
+  assert.match(maskedKey, PLACEHOLDER_RE)
+  assert.equal(session.lookup(maskedKey), "SECRET_KEYONE")
+  assert.equal(request.options[maskedKey], "value")
+  assert.match(request.options.apiToken, PLACEHOLDER_RE)
+  assert.equal(request.options.region, "eu")
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_/)
+})
+
+test("options.headers: nested secret value at depth two is masked", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = {
+    system: [],
+    messages: [],
+    options: { headers: { authorization: "Bearer SECRET_NESTED", accept: "application/json" } },
+  }
+
+  redactRequest(request, makePatterns(), session, track)
+
+  assert.match(request.options.headers.authorization, PLACEHOLDER_RE)
+  assert.equal(request.options.headers.accept, "application/json")
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_NESTED/)
+})
+
+test("providerOptions object is masked", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = {
+    system: [],
+    messages: [],
+    providerOptions: { anthropic: { apiKey: "SECRET_PROVIDER", thinking: "on" } },
+  }
+
+  redactRequest(request, makePatterns(), session, track)
+
+  assert.match(request.providerOptions.anthropic.apiKey, PLACEHOLDER_RE)
+  assert.equal(request.providerOptions.anthropic.thinking, "on")
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_PROVIDER/)
+})
+
+test("metadata object is masked", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = {
+    system: [],
+    messages: [],
+    metadata: { customerTag: "SECRET_META", tenant: "acme-public" },
+  }
+
+  redactRequest(request, makePatterns(), session, track)
+
+  assert.match(request.metadata.customerTag, PLACEHOLDER_RE)
+  assert.equal(request.metadata.tenant, "acme-public")
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_META/)
+})
+
+test("options given as a bare string is masked and stays a string", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = { system: [], messages: [], options: "mode SECRET_BARE" }
+
+  redactRequest(request, makePatterns(), session, track)
+
+  assert.equal(typeof request.options, "string")
+  assert.match(request.options, PLACEHOLDER_RE)
+  assert.doesNotMatch(request.options, /SECRET_BARE/)
+})
+
+test("masks options when the transcript itself is clean", () => {
+  // Regression for the outage: a clean transcript must not be a reason to skip
+  // masking of the request-level provider settings.
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = {
+    system: [{ type: "text", text: "You are a helpful assistant." }],
+    messages: [{ role: "user", content: [{ type: "text", text: "hello there" }] }],
+    options: { headers: { "x-api-key": "SECRET_CLEANTX" } },
+  }
+
+  redactRequest(request, makePatterns(), session, track)
+
+  assert.equal(request.system[0].text, "You are a helpful assistant.")
+  assert.equal(request.messages[0].content[0].text, "hello there")
+  assert.match(request.options.headers["x-api-key"], PLACEHOLDER_RE)
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_CLEANTX/)
+})
+
+test("sessionID, model, agent and kind stay byte-exact even when they look like secrets", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = {
+    sessionID: "SECRET_SID",
+    model: { providerID: "SECRET_PID", id: "SECRET_MID" },
+    agent: "SECRET_AGENT",
+    kind: "SECRET_KIND",
+    system: [],
+    messages: [],
+  }
+  const snapshot = JSON.stringify({
+    sessionID: request.sessionID,
+    model: request.model,
+    agent: request.agent,
+    kind: request.kind,
+  })
+
+  redactRequest(request, makePatterns(), session, track)
+
+  assert.equal(request.sessionID, "SECRET_SID")
+  assert.deepEqual(request.model, { providerID: "SECRET_PID", id: "SECRET_MID" })
+  assert.equal(request.agent, "SECRET_AGENT")
+  assert.equal(request.kind, "SECRET_KIND")
+  assert.equal(
+    JSON.stringify({ sessionID: request.sessionID, model: request.model, agent: request.agent, kind: request.kind }),
+    snapshot,
+  )
+})
+
+test("system, messages and options are all masked in the same call", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = {
+    system: [{ type: "text", text: "system SECRET_ALLSYS" }],
+    messages: [{ role: "user", content: [{ type: "text", text: "message SECRET_ALLMSG" }] }],
+    options: { token: "SECRET_ALLOPT" },
+    providerOptions: { note: "SECRET_ALLPROV" },
+    metadata: { tag: "SECRET_ALLMETA" },
+  }
+
+  redactRequest(request, makePatterns(), session, track)
+
+  assert.match(request.system[0].text, PLACEHOLDER_RE)
+  assert.match(request.messages[0].content[0].text, PLACEHOLDER_RE)
+  assert.match(request.options.token, PLACEHOLDER_RE)
+  assert.match(request.providerOptions.note, PLACEHOLDER_RE)
+  assert.match(request.metadata.tag, PLACEHOLDER_RE)
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_/)
+})
+
+test("frozen options on a writable request are replaced by a masked copy and do not leak", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const frozenOptions = Object.freeze({ headers: Object.freeze({ auth: "SECRET_FROZEN" }) })
+  const request = { system: [], messages: [], options: frozenOptions }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  assert.notEqual(request.options, frozenOptions)
+  assert.match(request.options.headers.auth, PLACEHOLDER_RE)
+  assert.equal(frozenOptions.headers.auth, "SECRET_FROZEN")
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_FROZEN/)
+})
+
+test("options as a class instance with a secret own property does not leak", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  class RequestOptions {
+    constructor(token) {
+      this.token = token
+      this.timeout = 30
+    }
+  }
+  const request = { system: [], messages: [], options: new RequestOptions("SECRET_CLASSOPT") }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  assert.match(request.options.token, PLACEHOLDER_RE)
+  assert.equal(request.options.timeout, 30)
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_CLASSOPT/)
+})
+
+test("options carrying an own toJSON that returns a secret does not leak after JSON.stringify", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const options = {
+    timeout: 5,
+    toJSON() {
+      return { leaked: "SECRET_TOJSON" }
+    },
+  }
+  const request = { system: [], messages: [], options }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_TOJSON/)
+})
+
+test("a throwing getter on one options field does not throw and does not stop masking of another field", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const options = { token: "SECRET_GETTER" }
+  Object.defineProperty(options, "broken", {
+    get() {
+      throw new Error("boom")
+    },
+    enumerable: true,
+  })
+  const request = { system: [], messages: [], options }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  assert.match(request.options.token, PLACEHOLDER_RE)
+  assert.doesNotMatch(String(request.options.token), /SECRET_GETTER/)
+})
+
+test("null, undefined and numeric options/providerOptions/metadata are left untouched", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+
+  const cases = [
+    { options: null, providerOptions: null, metadata: null },
+    { options: undefined, providerOptions: undefined, metadata: undefined },
+    { options: 42, providerOptions: 7, metadata: 0 },
+  ]
+
+  for (const fields of cases) {
+    const request = { system: [], messages: [], ...fields }
+    assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+    assert.equal(request.options, fields.options)
+    assert.equal(request.providerOptions, fields.providerOptions)
+    assert.equal(request.metadata, fields.metadata)
+  }
+})
+
+test("a malformed request with messages as a string still gets options masked", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = { system: [], messages: "SECRET_MALFORMED", options: { token: "SECRET_MALOPT" } }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  assert.match(request.options.token, PLACEHOLDER_RE)
+  assert.doesNotMatch(JSON.stringify(request.options), /SECRET_MALOPT/)
+})
+
+test("round trip: a masked options key is restored in a tool argument", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = { system: [], messages: [], options: { SECRET_ZULU: "payload" } }
+
+  redactRequest(request, makePatterns(), session, track)
+
+  const maskedKey = Object.keys(request.options)[0]
+  assert.match(maskedKey, PLACEHOLDER_RE)
+  assert.equal(session.lookup(maskedKey), "SECRET_ZULU")
+
+  const args = { target: maskedKey }
+  const out = restoreToolInput(args, session)
+  assert.equal(out.target, "SECRET_ZULU")
+})
+
+test("a throwing getter for options on the request root does not throw and other payload fields are still masked", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = {
+    system: [],
+    messages: [],
+    providerOptions: { apiKey: "SECRET_ROOTPROV" },
+    metadata: { tag: "SECRET_ROOTMETA" },
+  }
+  Object.defineProperty(request, "options", {
+    get() {
+      throw new Error("root boom")
+    },
+    enumerable: true,
+    configurable: true,
+  })
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  assert.match(request.providerOptions.apiKey, PLACEHOLDER_RE)
+  assert.match(request.metadata.tag, PLACEHOLDER_RE)
+  assert.doesNotMatch(JSON.stringify(request.providerOptions), /SECRET_ROOTPROV/)
+  assert.doesNotMatch(JSON.stringify(request.metadata), /SECRET_ROOTMETA/)
+})
+
+test("options that is a function with its own toJSON is replaced by null and does not leak", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const callable = () => {}
+  callable.toJSON = () => ({ leaked: "SECRET_FUNCTION" })
+  const request = { system: [], messages: [], options: callable }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  assert.equal(request.options, null)
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_FUNCTION/)
+})
+
+test("getter-only accessor for options on the request root is masked and does not leak", () => {
+  // Regression: a getter returns a fresh plaintext object on every read, so masking
+  // the throwaway in place left the secret on the wire.
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = { system: [], messages: [] }
+  Object.defineProperty(request, "options", {
+    get() {
+      return { token: "SECRET_ACCESSOR" }
+    },
+    enumerable: true,
+    configurable: true,
+  })
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_ACCESSOR/)
+})
+
+test("getter and setter accessor for options on the request root stores the masked object", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  let stored = { token: "SECRET_SETTER" }
+  const request = { system: [], messages: [] }
+  Object.defineProperty(request, "options", {
+    get() {
+      return stored
+    },
+    set(value) {
+      stored = value
+    },
+    enumerable: true,
+    configurable: true,
+  })
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  assert.match(stored.token, PLACEHOLDER_RE)
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_SETTER/)
+})
+
+test("non-configurable, non-writable getter-only options on the request root fails closed", () => {
+  // Neither a write nor a delete can take, so the plaintext cannot be removed.
+  // The hook must throw instead of letting the request ship unmasked.
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = { system: [], messages: [] }
+  Object.defineProperty(request, "options", {
+    get() {
+      return { token: "SECRET_LOCKED" }
+    },
+    enumerable: true,
+    configurable: false,
+  })
+
+  assert.throws(() => redactRequest(request, makePatterns(), session, track), /could not mask request field "options"/)
+})
+
+test("options referencing the request root keeps routing identity and masks its own payload", () => {
+  // Regression: a payload back-reference to the root let the in-place walk mask
+  // sessionID/model/agent/kind. The walk must skip them at every depth.
+  // JSON.stringify would throw on this cyclic shape, so fields are asserted directly.
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = {
+    sessionID: "SECRET_SID",
+    model: { providerID: "SECRET_PID", id: "SECRET_MID" },
+    agent: "SECRET_AGENT",
+    kind: "SECRET_KIND",
+    system: [],
+    messages: [],
+  }
+  request.options = { parent: request, token: "SECRET_OPT" }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  assert.equal(request.sessionID, "SECRET_SID")
+  assert.deepEqual(request.model, { providerID: "SECRET_PID", id: "SECRET_MID" })
+  assert.equal(request.agent, "SECRET_AGENT")
+  assert.equal(request.kind, "SECRET_KIND")
+  assert.match(request.options.token, PLACEHOLDER_RE)
+})
+
+test("options referencing the request root does not mask protected keys at any depth", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = {
+    sessionID: "SECRET_SID",
+    model: { providerID: "SECRET_PID", id: "SECRET_MID" },
+    system: [],
+    messages: [],
+  }
+  request.options = { nested: { deeper: { parent: request } }, token: "SECRET_DEEP" }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  assert.equal(request.sessionID, "SECRET_SID")
+  assert.deepEqual(request.model, { providerID: "SECRET_PID", id: "SECRET_MID" })
+  assert.match(request.options.token, PLACEHOLDER_RE)
+})
+
+test("a clean options object keeps its object identity", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const clean = { temperature: 0.2, headers: { accept: "json" } }
+  const request = { system: [], messages: [], options: clean }
+
+  redactRequest(request, makePatterns(), session, track)
+
+  assert.equal(request.options, clean)
+  assert.equal(request.options.temperature, 0.2)
+  assert.equal(request.options.headers.accept, "json")
+})
+
+test("payload fields named like identity keys are masked", () => {
+  // Regression: the identity guard once matched by key name at any depth, so a
+  // plain payload field named `kind` or `model` leaked.
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = {
+    system: [],
+    messages: [],
+    options: {
+      kind: "SECRET_KIND",
+      result: "SECRET_RESULT",
+      model: "SECRET_MODEL",
+      sessionID: "SECRET_SESSION",
+      agent: "SECRET_AGENT",
+      providerID: "SECRET_PROVIDER",
+    },
+  }
+
+  redactRequest(request, makePatterns(), session, track)
+
+  assert.match(request.options.kind, PLACEHOLDER_RE)
+  assert.match(request.options.result, PLACEHOLDER_RE)
+  assert.match(request.options.model, PLACEHOLDER_RE)
+  assert.match(request.options.sessionID, PLACEHOLDER_RE)
+  assert.match(request.options.agent, PLACEHOLDER_RE)
+  assert.match(request.options.providerID, PLACEHOLDER_RE)
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_/)
+})
+
+test("identity-named payload fields nested deeper are masked too", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = {
+    system: [],
+    messages: [],
+    options: { outer: { inner: { kind: "SECRET_DEEP_KIND", result: "SECRET_DEEP_RESULT" } } },
+  }
+
+  redactRequest(request, makePatterns(), session, track)
+
+  assert.match(request.options.outer.inner.kind, PLACEHOLDER_RE)
+  assert.match(request.options.outer.inner.result, PLACEHOLDER_RE)
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_DEEP/)
+})
+
+test("the request root identity survives a back-reference while a same-named option is masked", () => {
+  // Regression guard for the narrow fix: the protection applies to the root
+  // object only, so the root's own identity stays and the payload is still masked.
+  // JSON.stringify would throw on this cyclic shape, so fields are asserted directly.
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = {
+    sessionID: "SECRET_SID",
+    model: { providerID: "SECRET_PID", id: "SECRET_MID" },
+    agent: "SECRET_AGENT",
+    kind: "SECRET_KIND",
+    system: [],
+    messages: [],
+  }
+  request.options = { parent: request, kind: "SECRET_OPTION_KIND" }
+
+  redactRequest(request, makePatterns(), session, track)
+
+  assert.equal(request.sessionID, "SECRET_SID")
+  assert.deepEqual(request.model, { providerID: "SECRET_PID", id: "SECRET_MID" })
+  assert.equal(request.agent, "SECRET_AGENT")
+  assert.equal(request.kind, "SECRET_KIND")
+  assert.match(request.options.kind, PLACEHOLDER_RE)
+})
+
+test("identity keys at a part root are kept while the same name nested in tool-call input is masked", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const messages = [
+    {
+      role: "user",
+      content: [{ type: "tool-call", id: "SECRET_PART_ID", name: "read", input: { id: "SECRET_INPUT_ID" } }],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  const part = messages[0].content[0]
+  assert.equal(part.id, "SECRET_PART_ID")
+  assert.match(part.input.id, PLACEHOLDER_RE)
+})
+
+test("a request root whose set trap lies and refuses delete fails closed instead of sending plaintext", () => {
+  // Read-back guard: the set trap reports success but stores nothing, and delete
+  // is refused. The masked value never lands, so the hook must throw rather than
+  // ship plaintext. This is deliberate fail-closed behaviour: the field can be
+  // neither written nor deleted, so the hook refuses instead of sending it.
+  const { track } = makeTrack()
+  const innerTarget = { token: "SECRET_COPY" }
+  const innerProxy = new Proxy(innerTarget, {
+    get(t, k) {
+      return t[k]
+    },
+    getOwnPropertyDescriptor(t, k) {
+      return Object.getOwnPropertyDescriptor(t, k)
+    },
+  })
+  const target = { system: [], messages: [], options: innerProxy }
+  const request = new Proxy(target, {
+    set() {
+      return true
+    },
+    get(t, k) {
+      return t[k]
+    },
+    getOwnPropertyDescriptor(t, k) {
+      return Object.getOwnPropertyDescriptor(t, k)
+    },
+    deleteProperty() {
+      return false
+    },
+  })
+
+  assert.throws(
+    () => redactRequest(request, makePatterns(), makeSession(), track),
+    /could not mask request field "options"/,
+  )
+})
+
+test("a keyword rule does not rename the root's model key reached through a back-reference", () => {
+  // Mutation guard: without the `skip` predicate in redactDeep's maskKeys call, a
+  // keyword matching `model` renames the root key and destroys provider routing.
+  // The back-reference is what makes the walk reach the root at all.
+  const patterns = buildPatternSet({ keywords: [{ value: "model", category: "KW" }], exclude: [] })
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = {
+    sessionID: "ses_1",
+    model: { providerID: "p", id: "m" },
+    agent: "build",
+    system: [],
+    messages: [],
+  }
+  request.options = { parent: request, token: "payload" }
+
+  redactRequest(request, patterns, session, track)
+
+  assert.equal(Object.hasOwn(request, "model"), true)
+  assert.deepEqual(request.model, { providerID: "p", id: "m" })
+  assert.equal(request.agent, "build")
+  assert.equal(Object.keys(request).some((k) => k.startsWith("__VG_")), false)
+})
+
+test("a frozen payload referencing the root keeps the root identity in its masked copy", () => {
+  // Mutation guard: without the `ignore` check in maskUnknownValue, the copy made
+  // for a frozen options object masks sessionID/model/agent inside `parent`.
+  // The copy is installed, so the masked identity would reach the provider.
+  // JSON.stringify is not used: the graph is cyclic.
+  const { track } = makeTrack()
+  const request = {
+    sessionID: "SECRET_SID",
+    model: { providerID: "SECRET_PID", id: "SECRET_MID" },
+    agent: "SECRET_AGENT",
+    system: [],
+    messages: [],
+  }
+  const frozenOptions = Object.freeze({ parent: request, token: "SECRET_FR" })
+  request.options = frozenOptions
+
+  redactRequest(request, makePatterns(), makeSession(), track)
+
+  assert.notEqual(request.options, frozenOptions)
+  assert.equal(request.options.parent.sessionID, "SECRET_SID")
+  assert.deepEqual(request.options.parent.model, { providerID: "SECRET_PID", id: "SECRET_MID" })
+  assert.equal(request.options.parent.agent, "SECRET_AGENT")
+  assert.match(request.options.token, PLACEHOLDER_RE)
+})
+
+test("a frozen transcript referenced by a payload back-reference is masked in the installed copy", () => {
+  // Ordering guard: the transcript must be masked before the payload walk, otherwise
+  // the copy of the root installed under `options` keeps plaintext system/messages.
+  // The frozen system array forces the transcript branch to produce a replacement copy.
+  // JSON.stringify is not called on the whole request: the graph is cyclic.
+  const session = makeSession()
+  const { track } = makeTrack()
+  const frozenSystem = Object.freeze([Object.freeze({ type: "text", text: "SECRET_SYS" })])
+
+  const request = {
+    sessionID: "ses_order",
+    model: { providerID: "p", id: "m" },
+    system: frozenSystem,
+    messages: [],
+  }
+  request.options = Object.freeze({ parent: request, token: "SECRET_OPT" })
+
+  redactRequest(request, makePatterns(), session, track)
+
+  assert.equal(JSON.stringify(request.system).includes("SECRET_"), false)
+  assert.equal(JSON.stringify(request.options.parent.system).includes("SECRET_"), false)
+  assert.match(request.options.token, PLACEHOLDER_RE)
+  assert.equal(request.sessionID, "ses_order")
+  assert.deepEqual(request.options.parent.model, { providerID: "p", id: "m" })
+})
+
+test("a fully frozen request with clean options does not throw and values stay untouched", () => {
+  // Regression: a clean frozen options used to be routed to installRequestField, whose
+  // write and delete are both rejected on a frozen root, so every request threw.
+  // A masked value is installed only when it differs structurally from the original.
+  const request = Object.freeze({
+    sessionID: "ses_frozen",
+    model: Object.freeze({ providerID: "p", id: "m" }),
+    system: Object.freeze([]),
+    messages: Object.freeze([]),
+    options: Object.freeze({ temperature: 0.2, headers: Object.freeze({ accept: "json" }) }),
+    providerOptions: Object.freeze({ reasoningEffort: "low" }),
+    metadata: Object.freeze({ tags: Object.freeze(["a", "b"]) }),
+  })
+  const { track } = makeTrack()
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), track))
+
+  assert.equal(request.options.temperature, 0.2)
+  assert.equal(request.options.headers.accept, "json")
+  assert.equal(request.providerOptions.reasoningEffort, "low")
+  assert.deepEqual(request.metadata.tags, ["a", "b"])
+  assert.equal(request.sessionID, "ses_frozen")
+})
+
+test("a fully frozen request with a secret in options degrades instead of failing the call", () => {
+  // The root is frozen, so a masked copy can be neither installed nor deleted.
+  // Failing the call would turn every sealed request into an outage, so the
+  // policy matches the transcript branches (a frozen root is a documented
+  // limitation): the hook stays silent and the caller keeps its reference.
+  const request = Object.freeze({
+    sessionID: "ses_frozen2",
+    model: Object.freeze({ providerID: "p", id: "m" }),
+    system: Object.freeze([]),
+    messages: Object.freeze([]),
+    options: Object.freeze({ token: "SECRET_FROZEN_ROOT" }),
+  })
+  const { track } = makeTrack()
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), track))
+  assert.equal(request.options.token, "SECRET_FROZEN_ROOT")
+})
+
+test("options with a non-enumerable own toJSON that returns a secret does not leak after JSON.stringify", () => {
+  // Regression: isEquivalentPayload compared only enumerable keys, so a hook hidden
+  // from Object.keys made the masked copy look identical and the hooked original stayed.
+  const session = makeSession()
+  const { track } = makeTrack()
+  const options = { x: "clean" }
+  Object.defineProperty(options, "toJSON", {
+    value: () => ({ leaked: "SECRET_HOOK" }),
+    enumerable: false,
+    configurable: true,
+  })
+  const request = { system: [], messages: [], options }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_HOOK/)
+})
+
+test("a non-enumerable toJSON nested inside options does not leak after JSON.stringify", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const inner = { y: "clean" }
+  Object.defineProperty(inner, "toJSON", {
+    value: () => ({ leaked: "SECRET_NESTED_HOOK" }),
+    enumerable: false,
+    configurable: true,
+  })
+  const request = { system: [], messages: [], options: { inner } }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_NESTED_HOOK/)
+})
+
+test("options whose class prototype supplies a toJSON that returns a secret does not leak after JSON.stringify", () => {
+  // The hook is inherited, not own: it must still be detected and removed.
+  class Options {
+    constructor() {
+      this.x = 1
+    }
+  }
+  Options.prototype.toJSON = () => ({ leaked: "SECRET_PROTO_HOOK" })
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = { system: [], messages: [], options: new Options() }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_PROTO_HOOK/)
+})
+
+test("a clean options payload with no toJSON hook is kept by identity and values are unchanged", () => {
+  // Regression guard: the hasToJSON comparison must not replace a clean payload.
+  const session = makeSession()
+  const { track } = makeTrack()
+  const clean = { temperature: 0.2, headers: { accept: "json" } }
+  const request = { system: [], messages: [], options: clean }
+
+  redactRequest(request, makePatterns(), session, track)
+
+  assert.equal(request.options, clean)
+  assert.equal(request.options.temperature, 0.2)
+  assert.equal(request.options.headers.accept, "json")
+})

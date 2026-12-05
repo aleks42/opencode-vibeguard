@@ -236,7 +236,7 @@ function containsNonPlain(value, seen = new Set(), depth = 0) {
 }
 
 /** Redact a possibly-string, possibly-object value (returns the replacement). */
-function redactValue(value, patterns, session, onMatch, pathPrefix) {
+function redactValue(value, patterns, session, onMatch, pathPrefix, ignore) {
   if (typeof value === "string") {
     if (!value) return value
     return redactText(value, patterns, session, collect(onMatch, pathPrefix)).text
@@ -254,11 +254,11 @@ function redactValue(value, patterns, session, onMatch, pathPrefix) {
     // an element it does not own. Anything non-plain (at any depth) is still
     // payload of a known part, so it must fail closed — return a masked copy
     // instead of passing the original through.
-    return maskUnknownValue(value, patterns, session, collectUnknown(onMatch), pathPrefix, new Map(), 0, false)
+    return maskUnknownValue(value, patterns, session, collectUnknown(onMatch), pathPrefix, new Map(), 0, false, ignore)
   }
   // `redactDeep` masks values in place and keys by copy-on-write; a hostile
   // container that rejects a key rename is returned as a masked copy.
-  return redactDeep(value, patterns, session, onMatch, pathPrefix)
+  return redactDeep(value, patterns, session, onMatch, pathPrefix, ignore)
 }
 
 /**
@@ -515,7 +515,7 @@ const REDACTED_MARKER = "[redacted]"
  * (e.g. a Proxy whose `ownKeys` throws) yield `REDACTED_MARKER` — never the
  * original — so the fail-closed guarantee holds for hostile inputs too.
  */
-function maskUnknownValue(value, patterns, session, track, path, cache, depth, root) {
+function maskUnknownValue(value, patterns, session, track, path, cache, depth, root, ignore) {
   if (typeof value === "string") {
     const matched = []
     const masked = redactText(value, patterns, session, (m) => matched.push(m)).text
@@ -553,7 +553,7 @@ function maskUnknownValue(value, patterns, session, track, path, cache, depth, r
         out[i] = null
         continue
       }
-      out[i] = maskUnknownValue(item, patterns, session, track, `${path}[${i}]`, cache, depth + 1, false)
+      out[i] = maskUnknownValue(item, patterns, session, track, `${path}[${i}]`, cache, depth + 1, false, ignore)
     }
     return out
   }
@@ -578,13 +578,19 @@ function maskUnknownValue(value, patterns, session, track, path, cache, depth, r
       continue
     }
     if (key === "toJSON" || typeof item === "function") continue
+    // A field the caller protects (protocol identity reached through a
+    // back-reference to the request root) is copied verbatim, name and value.
+    if (typeof ignore === "function" && ignore(value, key, item)) {
+      out[key] = item
+      continue
+    }
     if (root && IDENTIFIER_KEYS.has(key)) {
       // Only a scalar identifier is protocol identity; a container under an
       // identifier key is payload and must still be masked.
-      out[key] = typeof item === "string" ? item : maskUnknownValue(item, patterns, session, track, `${path}.${key}`, cache, depth + 1, false)
+      out[key] = typeof item === "string" ? item : maskUnknownValue(item, patterns, session, track, `${path}.${key}`, cache, depth + 1, false, ignore)
       continue
     }
-    out[key] = maskUnknownValue(item, patterns, session, track, `${path}.${key}`, cache, depth + 1, false)
+    out[key] = maskUnknownValue(item, patterns, session, track, `${path}.${key}`, cache, depth + 1, false, ignore)
   }
   // Keys are payload here as well: an unknown part or a tool payload can carry a
   // secret as a field name. `IDENTIFIER_KEYS` stay verbatim only at the part
@@ -595,7 +601,9 @@ function maskUnknownValue(value, patterns, session, track, path, cache, depth, r
     session,
     (field) => track("unknown", { at: field }),
     path,
-    root ? (key, item) => IDENTIFIER_KEYS.has(key) && (item === null || typeof item !== "object") : undefined,
+    (key, item) =>
+      (typeof ignore === "function" && ignore(value, key, item)) ||
+      (root ? IDENTIFIER_KEYS.has(key) && (item === null || typeof item !== "object") : false),
   )
 }
 
@@ -822,6 +830,211 @@ function redactMessageFields(message, patterns, session, track, at) {
   )
 }
 
+/**
+ * Request-level fields that carry provider settings rather than transcript text.
+ *
+ * `options` is `Record<string, unknown>` by contract, `providerOptions` is handed
+ * to the provider SDK, and `metadata` is free-form: none of them is a closed
+ * numeric shape, so a header value, a provider override carrying a key, or a
+ * tagged customer id can sit in any of them. They are masked like any other
+ * payload (values and keys), while the rest of the request root is either the
+ * transcript (`system`, `messages`, handled by the branches below) or protocol
+ * identity (`sessionID`, `model`, `agent`, `kind`) that opencode routes on and
+ * that must stay byte-exact.
+ */
+const REQUEST_PAYLOAD_KEYS = ["options", "providerOptions", "metadata"]
+
+/**
+ * Request-root fields that must survive a walk that reaches back to the root.
+ *
+ * A payload field can hold a reference to the request itself (`options.parent =
+ * request`) or a cycle that passes through it. `redactValue` mutates plain
+ * containers in place, so such a walk would mask `sessionID` and `model` — and a
+ * masked `model` points the request at a provider that does not exist. The walk
+ * is scoped by an `ignore` predicate (`deep.js`), so the root's identity keys are
+ * skipped wherever the walk meets them. `system`/`messages` are handled by their
+ * own branches and are not `options`-shaped payload, so they are skipped too.
+ */
+const REQUEST_ROOT_PROTECTED = new Set([
+  "sessionID",
+  "model",
+  "agent",
+  "kind",
+  "system",
+  "messages",
+])
+
+/**
+ * Mask the request-level provider settings the transcript branches never see.
+ *
+ * Masks in place when the value is a plain writable container. A copy is
+ * installed when the walk had to produce one (a frozen or sealed container, a
+ * getter-backed value), so a request that is writable still ships masked.
+ *
+ * Every write is verified: `request[key] = masked` can be rejected (a frozen
+ * root) or silently ignored (an accessor with a getter and no setter on the
+ * root, which keeps returning the fresh plaintext object on every read — a real
+ * leak). When the install does not take, the field is **deleted** if the root is
+ * configurable, so the provider never receives the plaintext; if even that is
+ * rejected, the hook fails closed by throwing, which opencode reports instead of
+ * sending the request.
+ */
+function redactRequestFields(request, patterns, session, track) {
+  // Protect the routing identity only on the request root itself. Keying off the
+  // name alone would exempt a payload field called `kind` or `result` at any
+  // depth (`options.kind = "<secret>"`), which is data and must be masked.
+  const ignore = (container, key) => container === request && REQUEST_ROOT_PROTECTED.has(key)
+  for (const key of REQUEST_PAYLOAD_KEYS) {
+    // An accessor on the root regenerates its value on every read, so masking the
+    // object it returned is not durable: `request[key]` hands the plaintext back
+    // the next time. Such a field must be *installed*, never masked in place.
+    const live = isAccessorField(request, key)
+    let item
+    try {
+      item = request[key]
+    } catch {
+      // A throwing getter: the value is unreadable, and `JSON.stringify` would
+      // throw on it too, so it cannot reach the wire. Keep masking the others.
+      continue
+    }
+    if (item === undefined || item === null) continue
+    let masked
+    if (isCallable(item)) {
+      // A plain function vanishes from JSON, but one carrying its own `toJSON`
+      // is serialized through it and would re-expose the original value.
+      masked = null
+    } else if (typeof item === "string") {
+      if (!item) continue
+      masked = redactText(item, patterns, session, track("request", { at: key })).text
+    } else if (typeof item === "object") {
+      masked = redactValue(item, patterns, session, track("request", { at: key }), key, ignore)
+    } else {
+      continue
+    }
+    // `masked === item` normally means "nothing to do, keep the identity". A copy
+    // path always returns a new object, so equivalence is compared by value: a
+    // frozen payload with nothing to hide produces a verbatim copy and must not be
+    // installed (a rejected write would otherwise fail the hook for no reason).
+    // For an accessor the identity is a throwaway and the field still leaks, so the
+    // field is installed regardless.
+    if (!live && isEquivalentPayload(masked, item)) continue
+    installRequestField(request, key, masked)
+  }
+}
+
+/**
+ * Structural equality for a payload value, cycle-safe and depth-bounded.
+ *
+ * Used to tell "a masked copy was produced" (frozen or non-plain input always
+ * yields a new object) from "the copy actually hides something". Comparison stops
+ * at `MAX_DEPTH` and reports `false` there, so an over-deep value takes the
+ * install path rather than being declared clean.
+ */
+function isEquivalentPayload(a, b, depth = 0, seen = new Map()) {
+  if (a === b) return true
+  if (typeof a !== typeof b) return false
+  if (a === null || b === null || typeof a !== "object") {
+    // NaN is the only primitive that is not `===` to itself; both sides NaN is equal.
+    return Number.isNaN(a) && Number.isNaN(b)
+  }
+  if (depth > MAX_DEPTH) return false
+  const paired = seen.get(a)
+  if (paired === b) return true
+  seen.set(a, b)
+
+  // A serialization hook is not part of `Object.keys`, and the masked copy never
+  // carries one (`maskUnknownValue` drops it). Two objects that differ only in a
+  // hidden `toJSON` therefore are NOT equivalent: the original would re-serialize
+  // the plaintext on the way out, so it must be installed over. A non-enumerable
+  // hook is invisible to `Object.keys` but is called by `JSON.stringify`, which
+  // makes it the exact way around a value-equality check.
+  try {
+    if (hasToJSON(a) !== hasToJSON(b)) return false
+  } catch {
+    return false
+  }
+
+  let aIsArray, bIsArray
+  try {
+    aIsArray = Array.isArray(a)
+    bIsArray = Array.isArray(b)
+  } catch {
+    return false
+  }
+  if (aIsArray !== bIsArray) return false
+
+  let aKeys, bKeys
+  try {
+    aKeys = Object.keys(a)
+    bKeys = Object.keys(b)
+  } catch {
+    return false
+  }
+  if (aKeys.length !== bKeys.length) return false
+  for (const key of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(b, key)) return false
+    let av, bv
+    try {
+      av = a[key]
+      bv = b[key]
+    } catch {
+      return false
+    }
+    if (!isEquivalentPayload(av, bv, depth + 1, seen)) return false
+  }
+  return true
+}
+
+/** True when `object[key]` is backed by a getter (its value is regenerated). */
+function isAccessorField(object, key) {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(object, key)
+    return Boolean(descriptor && (descriptor.get || descriptor.set))
+  } catch {
+    // A hostile root: assume the worst, so the value is installed rather than
+    // assumed to be maskable in place.
+    return true
+  }
+}
+
+/**
+ * Install a masked value on the request root, verifying that the write took.
+ *
+ * A plain assignment is not proof: on an accessor with a getter and no setter
+ * (or a non-writable data property) in strict mode it throws, and in sloppy
+ * settings it is silently ignored. Reading the field back is the only reliable
+ * check, and a mismatch means the original is still live on the wire.
+ */
+function installRequestField(request, key, masked) {
+  try {
+    request[key] = masked
+    if (request[key] === masked) return
+  } catch {
+    // Frozen root or an accessor without a setter: fall through to the delete.
+  }
+  try {
+    // Removing the field is fail-closed: the provider gets no value at all
+    // instead of the plaintext. A rejected delete means the request itself is
+    // not configurable, and there is no safe outcome left.
+    if (delete request[key]) return
+    if (!Object.prototype.hasOwnProperty.call(request, key)) return
+  } catch {
+    // Non-configurable: nothing can be removed either.
+  }
+  // A frozen root is the documented limitation: the transcript branches hit the
+  // same wall and keep their copy to themselves rather than failing the call, so
+  // a sealed request degrades to a no-op here too. Turning it into a throw would
+  // make every request an outage the moment opencode hands over frozen state.
+  let frozen = false
+  try {
+    frozen = Object.isFrozen(request)
+  } catch {
+    frozen = false
+  }
+  if (frozen) return
+  throw new Error(`vibeguard: could not mask request field "${key}"`)
+}
+
 /** Fields a `text`/`reasoning`/`compaction` branch has already masked itself. */
 const HANDLED_BY_TEXT_BRANCH = new Set(["text"])
 /** Fields a `tool-call` branch has already masked itself. */
@@ -841,6 +1054,23 @@ export function redactRequest(request, patterns, session, track) {
     // caller keeps the object), so the hook is removed in place.
     stripToJSON(request)
   }
+
+  // The transcript goes first. A payload field can hold a reference to the
+  // request root (`options.parent = request`), and the copy the payload walk
+  // makes of that root keeps `system`/`messages` by reference — so masking the
+  // payload first would leave the installed copy pointing at plaintext that the
+  // transcript branches replace afterwards. Provider settings are masked in a
+  // `finally`, so the early returns below (a malformed `messages`) cannot skip
+  // them either.
+  try {
+    redactTranscript(request, patterns, session, track)
+  } finally {
+    redactRequestFields(request, patterns, session, track)
+  }
+}
+
+/** Mask `system` and `messages` in place; called by `redactRequest`. */
+function redactTranscript(request, patterns, session, track) {
   // Reading a property can throw (a getter on a hostile/accessor-backed payload).
   // Guard each read so one bad field cannot abort the masking of the rest.
   let system

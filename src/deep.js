@@ -329,7 +329,7 @@ export function restoreDeep(value, session, onRestore, pathPrefix = "") {
  * @param {(match: { category: string, placeholder: string, start: number, end: number, field: string, original: string }) => void} [onMatch] optional match collector (for DEBUG logging)
  * @param {string} [pathPrefix] label prepended to every reported field path
  */
-export function redactDeep(value, patterns, session, onMatch, pathPrefix = "") {
+export function redactDeep(value, patterns, session, onMatch, pathPrefix = "", ignore) {
   const seen = new WeakSet()
   // Masked copies produced for containers that reject a key rename. Tracked so a
   // container referenced twice (a shared config object in tool args) is masked at
@@ -365,6 +365,9 @@ export function redactDeep(value, patterns, session, onMatch, pathPrefix = "") {
     for (const key of Object.keys(node)) {
       const v = node[key]
       const path = childPath(nodePath, key)
+      // A field the caller protects (protocol identity reached through a
+      // back-reference to the request root) is neither masked nor renamed.
+      if (typeof ignore === "function" && ignore(node, key, v)) continue
       if (typeof v === "string") {
         node[key] = redactText(v, patterns, session, collect(path)).text
       } else if (v && typeof v === "object") {
@@ -377,7 +380,14 @@ export function redactDeep(value, patterns, session, onMatch, pathPrefix = "") {
     // id>"]`). The walk above only rewrites values, so keys are masked last.
     // `maskKeys` deletes and re-assigns, which a plain writable object accepts;
     // if a hostile container rejects it, the copy it returns is propagated.
-    const out = maskKeys(node, patterns, session, collect, nodePath)
+    const out = maskKeys(
+      node,
+      patterns,
+      session,
+      collect,
+      nodePath,
+      typeof ignore === "function" ? (key, item) => ignore(node, key, item) : undefined,
+    )
     if (out !== node) copies.set(node, out)
     return out
   }
