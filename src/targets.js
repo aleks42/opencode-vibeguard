@@ -13,18 +13,21 @@ const isProxy = types.isProxy
  *   Message        = { id?, role, content: ContentPart[] }
  *   ContentPart    = text | media | tool-call | tool-result | reasoning | compaction | effort
  *
- * Only text-bearing fields are walked. `media` carries binary/URL assets and is
- * deliberately skipped; `effort` holds reasoning-effort enums only. Anything
- * else is treated as text-bearing and masked by default (fail-closed), so a
- * future free-form part type cannot silently leak.
+ * Only text-bearing fields are walked. `media` carries a `Media.Asset` (a
+ * functional locator the provider resolves, or the bytes themselves) next to a
+ * human-readable `filename`: the label is masked, the asset is left intact (see
+ * the `media` branch for why). `effort` holds reasoning-effort enums only.
+ * Anything else is treated as text-bearing and masked by default (fail-closed),
+ * so a future free-form part type cannot silently leak.
  */
 
 /**
  * V2 `ContentPart` types that are known to hold no free-form text and are
- * deliberately skipped. Kept as an explicit set so that adding a branch is a
- * conscious act; `test/targets.test.js` pins this contract.
+ * deliberately skipped wholesale. Kept as an explicit set so that adding a
+ * branch is a conscious act; `test/targets.test.js` pins this contract.
+ * `media` is not here: it has a label field of its own and gets a branch.
  */
-const SKIP_PART_TYPES = new Set(["media", "effort"])
+const SKIP_PART_TYPES = new Set(["effort"])
 
 /**
  * Recursion bound for the fail-closed walk. Real requests are shallow; this only
@@ -747,6 +750,196 @@ function redactTextField(part, key, type, patterns, session, track, at) {
   }
 }
 
+/**
+ * Fields of a `Media.Asset` that are the provider-controlled functional core.
+ *
+ * `source` is the locator (`url`/`data`/`provider`+`id`), `mediaType`/`kind`
+ * select the encoder, `info` carries width/height/duration, `expiresAt` decides
+ * whether the asset is still valid, and `providerMetadata` is a provider-issued
+ * token that is echoed back. `headers` and `middleware` are the HTTP request
+ * opencode uses to download a `url` source (a header there can be an
+ * authorization credential) and the function that performs it. All of them are
+ * consumed by opencode or the provider, not read by a human, so they travel
+ * verbatim — and `middleware`, being a callable, would otherwise be nulled and
+ * break the download.
+ */
+const MEDIA_ASSET_KEYS = new Set([
+  "source",
+  "mediaType",
+  "kind",
+  "info",
+  "expiresAt",
+  "providerMetadata",
+  "headers",
+  "middleware",
+])
+
+/**
+ * Mask fields of a media asset that are **not** part of its known shape.
+ *
+ * The asset is a provider-controlled object, so its known shape is exempt. A
+ * field added by a future revision, or a stray value attached to an asset, is
+ * not exempt: it is payload and is masked like any other.
+ *
+ * Writes are in place when the asset allows it. A class instance cannot be
+ * replaced by a copy without losing its prototype, its private fields and its
+ * `toJSON` hook, which is exactly what makes the asset work — so for a class
+ * instance a rejected write is dropped, and only a **plain** object (which by
+ * definition is not the real shape) is copied instead.
+ *
+ * Returns the asset callers should keep using: the original when it could be
+ * masked in place, a masked copy for a plain object that rejected a write. The
+ * caller must write it back, because a rename in particular cannot be done with
+ * an assignment.
+ */
+function redactMediaAsset(asset, patterns, session, track, at) {
+  if (!asset || typeof asset !== "object") return asset
+  const plain = isPlainContainer(asset)
+  let out = asset
+
+  const write = (key, value) => {
+    try {
+      out[key] = value
+      return
+    } catch {
+      // A frozen asset rejects the write.
+    }
+    // Only a plain object can be copied safely (see above). The copy is made
+    // once, and its `toJSON` is stripped: `{ ...asset }` would carry an own hook
+    // into the copy and re-expose the unmasked value at serialization time.
+    if (!plain) return
+    if (out === asset) out = stripToJSON({ ...asset })
+    try {
+      out[key] = value
+    } catch {
+      // A non-writable property even on the copy: leave the original value.
+    }
+  }
+
+  let keys
+  try {
+    keys = Object.keys(out)
+  } catch {
+    return out
+  }
+  for (const key of keys) {
+    if (MEDIA_ASSET_KEYS.has(key)) continue
+    let item
+    try {
+      item = out[key]
+    } catch {
+      continue
+    }
+    if (isCallable(item)) {
+      write(key, null)
+      continue
+    }
+    if (typeof item === "string" && item) {
+      const masked = redactText(item, patterns, session, track("media", { at: `${at}.${key}` })).text
+      if (masked !== item) write(key, masked)
+    } else if (item && typeof item === "object") {
+      const masked = redactValue(item, patterns, session, track("media", { at: `${at}.${key}` }), `${at}.${key}`)
+      if (masked !== item) write(key, masked)
+    }
+  }
+  // A plain object asset is not the real shape (the real one is a class
+  // instance), so it is untrusted: its key names are payload too. Renaming is
+  // assign + delete, so `maskKeys` returns a copy when the container rejects it;
+  // that copy must be returned and written back, never discarded.
+  if (plain) {
+    out = maskKeys(
+      out,
+      patterns,
+      session,
+      (field) => track("media", { at: field }),
+      at,
+      (key) => MEDIA_ASSET_KEYS.has(key),
+    )
+  }
+  return out
+}
+
+/**
+ * Read a field of a part without letting a hostile getter escape the hook.
+ * Returns `{ ok: false }` when the read throws.
+ */
+function tryRead(object, key) {
+  try {
+    return { ok: true, value: object[key] }
+  } catch {
+    return { ok: false }
+  }
+}
+
+/**
+ * Mask a `media` part.
+ *
+ * Real shape (opencode `AI.Content.Media`): `{ type, media: Media.Asset,
+ * filename?, cache?, providerMetadata? }`. The asset is a class instance, not
+ * a plain object: `Media.Source` is a union (`bytes` | `base64` | `url` |
+ * `ref`), opencode turns it into a provider `file` part, and for a `url` source
+ * it either downloads the bytes locally (`materialize()`, on an `inlineMedia`
+ * route) or hands the URL to the provider to fetch. The locator is therefore
+ * **functional**: replacing it with a placeholder makes the download or the
+ * provider fetch fail, and there is no restore stage between this hook and the
+ * provider.
+ *
+ * The policy is therefore "mask the label, keep the functional core, mask
+ * everything else":
+ *
+ * - `filename` is a human-readable label and is masked.
+ * - The asset's **known shape** (`MEDIA_ASSET_KEYS`) travels verbatim: the
+ *   locator, the encoder metadata and the provider token are consumed by
+ *   opencode or the provider, and a placeholder in them breaks the attachment.
+ * - Every **other** field of the asset, and every other field of the part, is
+ *   masked like on any other part type.
+ *
+ * Writes go through `assignField`, so a frozen part yields a shallow copy that
+ * still references the original asset instead of throwing and falling back to
+ * the unknown-part rebuild (which would destroy the class and break the
+ * attachment). A throwing getter on a field is skipped, not allowed to escape.
+ */
+function redactMediaPart(part, patterns, session, track, at) {
+  let out = part
+
+  const filename = tryRead(part, "filename")
+  if (filename.ok) {
+    const value = filename.value
+    if (isCallable(value)) {
+      out = assignField(out, "filename", null)
+    } else if (typeof value === "string") {
+      if (value) {
+        const masked = redactText(value, patterns, session, track("media", { at })).text
+        if (masked !== value) out = assignField(out, "filename", masked)
+      }
+    } else if (value && typeof value === "object") {
+      const masked = redactValue(value, patterns, session, track("media", { at: `${at}.filename` }), `${at}.filename`)
+      if (masked !== value) out = assignField(out, "filename", masked)
+    }
+  }
+
+  const asset = tryRead(part, "media")
+  if (asset.ok) {
+    const value = asset.value
+    if (isCallable(value)) {
+      out = assignField(out, "media", null)
+    } else if (typeof value === "string" && value) {
+      // A valid asset is never a string, so this is malformed payload.
+      out = assignField(out, "media", redactText(value, patterns, session, track("media", { at })).text)
+    } else if (value && typeof value === "object") {
+      // The asset's known shape is the functional locator and stays by
+      // reference; only its unknown extra fields are touched. A plain-object
+      // asset can come back as a copy (a rename or a rejected write), and that
+      // copy must be installed — discarding it is exactly the leak the copy was
+      // meant to close.
+      const masked = redactMediaAsset(value, patterns, session, track, `${at}.media`)
+      if (masked !== value) out = assignField(out, "media", masked)
+    }
+  }
+
+  return redactRemainingFields(out, HANDLED_BY_MEDIA, patterns, session, track, at)
+}
+
 /** Redact one `ContentPart` in place. Returns the (possibly replaced) part. */
 function redactPart(part, patterns, session, track, at) {
   if (!part || typeof part !== "object") return part
@@ -782,9 +975,14 @@ function redactPart(part, patterns, session, track, at) {
       return redactRemainingFields(part, HANDLED_BY_TOOL_RESULT, patterns, session, track, at)
     }
 
-    // `media` (binary/URL asset) and `effort` (enum) hold no free-form text and
-    // are skipped deliberately. Any other type is unknown to this plugin, so we
-    // fail closed and replace the part with a masked copy.
+    // `media`: the label is masked and the asset keeps its functional core while
+    // every unknown field is masked (see `redactMediaPart`).
+    case "media":
+      return redactMediaPart(part, patterns, session, track, at)
+
+    // `effort` (enum) holds no free-form text and is skipped deliberately. Any
+    // other type is unknown to this plugin, so we fail closed and replace the
+    // part with a masked copy.
     default: {
       if (typeof part.type === "string" && SKIP_PART_TYPES.has(part.type)) return part
       return redactUnknownPart(part, patterns, session, track, at)
@@ -821,7 +1019,14 @@ function redactMessageContent(content, patterns, session, track, at) {
     }
     return list
   }
-  // An object form that is not a part array: still payload.
+  // An object form that is not a part array: still payload. A part-shaped object
+  // (`type` is a string) is dispatched exactly like an array entry, so a `media`
+  // part keeps its `Media.Asset` instead of being rebuilt into a plain copy that
+  // no longer works. Any other object is walked as ordinary payload.
+  const type = tryRead(content, "type")
+  if (type.ok && typeof type.value === "string") {
+    return redactEntry(content, patterns, session, track, `${at}.content`)
+  }
   return redactValue(content, patterns, session, track("message", { at: `${at}.content` }), `${at}.content`)
 }
 
@@ -1262,6 +1467,13 @@ const HANDLED_BY_TEXT_BRANCH = new Set(["text"])
 const HANDLED_BY_TOOL_CALL = new Set(["input"])
 /** Fields a `tool-result` branch has already masked itself. */
 const HANDLED_BY_TOOL_RESULT = new Set(["result"])
+/**
+ * Fields a `media` branch has handled itself: `media` is the asset (walked by
+ * `redactMediaAsset`, which keeps its functional core and masks the rest) and
+ * `filename` is the label the branch already masked. `type` needs no entry:
+ * `IDENTIFIER_KEYS` already keeps every scalar discriminator verbatim.
+ */
+const HANDLED_BY_MEDIA = new Set(["media", "filename"])
 
 /**
  * Redact every text-bearing field of a V2 session request in place.

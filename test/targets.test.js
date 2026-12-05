@@ -39,7 +39,7 @@ test("redacts system parts in place", () => {
   assert.equal(system[1].text, "nothing here")
 })
 
-test("redacts text and reasoning content parts, keeps media/effort intact", () => {
+test("redacts text and reasoning content parts, keeps a media asset without filename and effort intact", () => {
   const session = makeSession()
   const { track } = makeTrack()
   const media = { type: "media", media: { source: { type: "url", url: "https://example.test/a.png" } } }
@@ -285,13 +285,15 @@ test("frozen args keep their identity when nothing needs restoring", () => {
  * Contract test for the V2 `ContentPart` union (see `@opencode/ai` schema/messages):
  *   text | media | tool-call | tool-result | reasoning | compaction | effort
  *
- * The plugin must either redact the part or skip it on purpose (media/effort).
+ * The plugin must either redact the part or skip it on purpose (effort).
+ * `media` is redacted field-wise (filename, extra fields) while its asset is kept
+ * verbatim, so it is classified as redacted here.
  * A new free-form part type must not pass through silently: the fail-closed
  * `default` branch redacts unknown string fields. If V2 adds or renames a part
  * type, review this list and `SKIP_PART_TYPES` in `src/targets.js` together.
  */
-const KNOWN_REDACTED_PARTS = ["text", "tool-call", "tool-result", "reasoning", "compaction"]
-const KNOWN_SKIPPED_PARTS = ["media", "effort"]
+const KNOWN_REDACTED_PARTS = ["text", "tool-call", "tool-result", "reasoning", "compaction", "media"]
+const KNOWN_SKIPPED_PARTS = ["effort"]
 
 test("V2 ContentPart union: declared classification matches observed behaviour", () => {
   const redact = (type) => {
@@ -331,7 +333,7 @@ test("known text-bearing parts are redacted", () => {
   }
 })
 
-test("known non-text parts are left untouched", () => {
+test("known skipped parts are left untouched", () => {
   const session = makeSession()
   const { track } = makeTrack()
 
@@ -1160,13 +1162,360 @@ test("tool-result content entry keeps clean mime and uri fields", () => {
   assert.equal(entry.uri, "file:///a")
 })
 
-test("media part is still skipped: an extra secret field is deliberately left as is", () => {
-  // Policy pin: `media` is a deliberate skip. If this policy changes, this test must change with it.
-  const messages = [{ role: "user", content: [{ type: "media", text: "SECRET_UNION" }] }]
+test("media part: an extra secret field is masked, asset URL survives byte-identical", () => {
+  const asset = { source: { type: "url", url: "https://example.test/a.png" } }
+  const messages = [
+    { role: "user", content: [{ type: "media", text: "SECRET_UNION", media: asset }] },
+  ]
 
   redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
 
-  assert.equal(messages[0].content[0].text, "SECRET_UNION")
+  const part = messages[0].content[0]
+  assert.match(part.text, PLACEHOLDER_RE)
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+  assert.equal(part.media.source.url, "https://example.test/a.png")
+})
+
+test("media part: filename is masked and the asset URL stays byte-identical", () => {
+  const asset = { source: { type: "url", url: "https://example.test/SECRET_UNION/a.png" } }
+  const part = { type: "media", filename: "SECRET_UNION.png", media: asset }
+  const messages = [{ role: "user", content: [part] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const out = messages[0].content[0]
+  assert.match(out.filename, PLACEHOLDER_RE)
+  assert.doesNotMatch(out.filename, /SECRET_UNION/)
+  assert.equal(out.media, asset)
+  assert.equal(out.media.source.url, "https://example.test/SECRET_UNION/a.png")
+})
+
+test("media part: a base64 source payload survives while filename is masked", () => {
+  const part = {
+    type: "media",
+    filename: "SECRET_UNION.png",
+    media: { source: { type: "base64", data: "iVBORw0KGgo=", mediaType: "image/png" } },
+  }
+  const messages = [{ role: "user", content: [part] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const out = messages[0].content[0]
+  assert.match(out.filename, PLACEHOLDER_RE)
+  assert.equal(out.media.source.data, "iVBORw0KGgo=")
+  assert.equal(out.media.source.mediaType, "image/png")
+})
+
+test("media part: a class-instance asset keeps its prototype and toJSON hook", () => {
+  class FakeAsset {
+    constructor(src) {
+      this.source = src
+      this.mediaType = "image/png"
+    }
+    toJSON() {
+      return { source: this.source }
+    }
+  }
+  const asset = new FakeAsset({ type: "url", url: "https://example.test/a.png" })
+  const part = { type: "media", filename: "SECRET_UNION.png", media: asset }
+  const messages = [{ role: "user", content: [part] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const out = messages[0].content[0]
+  assert.match(out.filename, PLACEHOLDER_RE)
+  assert.equal(out.media, asset)
+  assert.ok(out.media instanceof FakeAsset)
+  assert.equal(typeof out.media.toJSON, "function")
+  assert.equal(out.media.source.url, "https://example.test/a.png")
+})
+
+test("media part: an extra providerMetadata secret is masked", () => {
+  const part = {
+    type: "media",
+    media: { source: { type: "url", url: "https://example.test/a.png" } },
+    providerMetadata: { note: "SECRET_UNION" },
+  }
+  const messages = [{ role: "user", content: [part] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const out = messages[0].content[0]
+  assert.match(out.providerMetadata.note, PLACEHOLDER_RE)
+  assert.doesNotMatch(JSON.stringify(out), /SECRET_UNION/)
+})
+
+test("media part: a frozen part yields a masked copy that keeps the same asset", () => {
+  const asset = { source: { type: "url", url: "https://example.test/a.png" } }
+  const frozenPart = Object.freeze({ type: "media", filename: "SECRET_UNION.png", media: asset })
+  const messages = [{ role: "user", content: [frozenPart] }]
+
+  assert.doesNotThrow(() =>
+    redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track),
+  )
+
+  const out = messages[0].content[0]
+  assert.notEqual(out, frozenPart)
+  assert.match(out.filename, PLACEHOLDER_RE)
+  assert.equal(out.media, asset)
+  assert.equal(frozenPart.filename, "SECRET_UNION.png")
+})
+
+test("media part: a malformed string media value is masked", () => {
+  const messages = [{ role: "user", content: [{ type: "media", media: "SECRET_UNION" }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.match(messages[0].content[0].media, PLACEHOLDER_RE)
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+})
+
+test("media part without filename is left structurally unchanged", () => {
+  const asset = { source: { type: "url", url: "https://example.test/a.png" } }
+  const part = { type: "media", media: asset }
+  const snapshot = structuredClone(part)
+  const messages = [{ role: "user", content: [part] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.equal(messages[0].content[0], part)
+  assert.equal(messages[0].content[0].media, asset)
+  assert.deepEqual(messages[0].content[0], snapshot)
+})
+
+/**
+ * Media asset policy: the known shape (`MEDIA_ASSET_KEYS`) travels verbatim, every
+ * other field of the asset is masked, and callables are replaced with `null`.
+ */
+class MediaAsset {
+  constructor(source, mediaType = "image/png") {
+    this.source = source
+    this.mediaType = mediaType
+  }
+
+  toJSON() {
+    return { source: this.source, mediaType: this.mediaType }
+  }
+}
+
+test("media asset: an extra string field on a class instance is masked, the instance is kept", () => {
+  const asset = new MediaAsset({ type: "url", url: "https://example.test/a.png" })
+  asset.note = "SECRET_UNION"
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const out = messages[0].content[0].media
+  assert.equal(out, asset)
+  assert.ok(out instanceof MediaAsset)
+  assert.equal(Object.getPrototypeOf(out), MediaAsset.prototype)
+  assert.equal(out.toJSON, MediaAsset.prototype.toJSON)
+  assert.match(out.note, PLACEHOLDER_RE)
+  assert.doesNotMatch(out.note, /SECRET_UNION/)
+  assert.equal(out.source.url, "https://example.test/a.png")
+  assert.equal(out.mediaType, "image/png")
+})
+
+test("media asset: an extra object field is masked and its clean sibling is kept", () => {
+  const asset = new MediaAsset({ type: "url", url: "https://example.test/a.png" })
+  asset.meta = { note: "SECRET_UNION", lang: "en" }
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const out = messages[0].content[0].media
+  assert.ok(out instanceof MediaAsset)
+  assert.match(out.meta.note, PLACEHOLDER_RE)
+  assert.equal(out.meta.lang, "en")
+  assert.equal(out.source.url, "https://example.test/a.png")
+})
+
+test("media asset: an extra callable field is replaced with null", () => {
+  const asset = new MediaAsset({ type: "url", url: "https://example.test/a.png" })
+  asset.resolve = () => "SECRET_UNION"
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const out = messages[0].content[0].media
+  assert.equal(out.resolve, null)
+  assert.ok(out instanceof MediaAsset)
+  assert.equal(out.source.url, "https://example.test/a.png")
+})
+
+test("media asset: a plain-object asset has its unknown string masked and its unknown key renamed", () => {
+  const asset = {
+    source: { type: "url", url: "https://example.test/a.png" },
+    note: "SECRET_UNION",
+    SECRET_UNION: "clean",
+  }
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const out = messages[0].content[0].media
+  assert.match(out.note, PLACEHOLDER_RE)
+  assert.equal(Object.keys(out).includes("SECRET_UNION"), false)
+  const renamed = Object.keys(out).find((key) => PLACEHOLDER_RE.test(key))
+  assert.ok(renamed, "the secret key must be renamed to a placeholder")
+  assert.equal(out[renamed], "clean")
+  assert.equal(out.source.url, "https://example.test/a.png")
+})
+
+test("media asset: the known functional shape travels byte-identical, middleware included", () => {
+  const source = { type: "base64", data: "iVBORw0KGgo=", mediaType: "image/png" }
+  const info = { width: 2, height: 2 }
+  const providerMetadata = { openai: { fileId: "file-abc123" } }
+  const headers = { "x-trace": "abc123" }
+  const middleware = () => 1
+  const asset = Object.assign(new MediaAsset(source), {
+    kind: "image",
+    info,
+    expiresAt: "2030-01-01T00:00:00.000Z",
+    providerMetadata,
+    headers,
+    middleware,
+  })
+  const messages = [{ role: "user", content: [{ type: "media", filename: "clean.png", media: asset }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const out = messages[0].content[0].media
+  assert.equal(out, asset)
+  assert.equal(out.source, source)
+  assert.equal(out.source.data, "iVBORw0KGgo=")
+  assert.equal(out.mediaType, "image/png")
+  assert.equal(out.kind, "image")
+  assert.equal(out.info, info)
+  assert.equal(out.expiresAt, "2030-01-01T00:00:00.000Z")
+  assert.equal(out.providerMetadata, providerMetadata)
+  assert.equal(out.headers, headers)
+  assert.equal(out.middleware, middleware)
+  assert.equal(typeof out.middleware, "function")
+  assert.equal(out.middleware(), 1)
+})
+
+test("media asset: a sealed asset with an extra field does not crash and keeps its class", () => {
+  const asset = new MediaAsset({ type: "url", url: "https://example.test/a.png" })
+  asset.note = "SECRET_UNION"
+  Object.seal(asset)
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track))
+
+  const out = messages[0].content[0].media
+  assert.equal(out, asset)
+  assert.ok(out instanceof MediaAsset)
+  assert.equal(Object.isSealed(out), true)
+  assert.match(out.note, PLACEHOLDER_RE)
+  assert.equal(out.source.url, "https://example.test/a.png")
+})
+
+test("media part: a throwing filename getter does not escape the hook", () => {
+  const asset = new MediaAsset({ type: "url", url: "https://example.test/a.png" })
+  const part = { type: "media", media: asset, note: "SECRET_UNION" }
+  Object.defineProperty(part, "filename", {
+    get() {
+      throw new Error("filename getter")
+    },
+    enumerable: true,
+  })
+  const messages = [{ role: "user", content: [part] }]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track))
+
+  const out = messages[0].content[0]
+  assert.match(out.note, PLACEHOLDER_RE)
+  assert.equal(out.media, asset)
+})
+
+test("media part: a throwing media getter does not escape the hook", () => {
+  const part = { type: "media", filename: "clean.png", note: "SECRET_UNION" }
+  Object.defineProperty(part, "media", {
+    get() {
+      throw new Error("media getter")
+    },
+    enumerable: true,
+  })
+  const messages = [{ role: "user", content: [part] }]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track))
+
+  const out = messages[0].content[0]
+  assert.match(out.note, PLACEHOLDER_RE)
+  assert.equal(out.filename, "clean.png")
+})
+
+test("media asset: a frozen plain-object asset is replaced by a masked copy, not left on the wire", () => {
+  // Regression: the rename in `maskKeys` returns a copy for a frozen object, and
+  // that copy used to be discarded, so the secret key and value stayed on the wire.
+  const asset = Object.freeze({
+    source: { type: "url", url: "https://example.test/a.png" },
+    note: "SECRET_UNION",
+    SECRET_UNION: "clean",
+  })
+  const sourceRef = asset.source
+  const part = { type: "media", media: asset, filename: "clean.png" }
+  const messages = [{ role: "user", content: [part] }]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track))
+
+  const out = messages[0].content[0].media
+  assert.notEqual(out, asset)
+  assert.equal(Object.prototype.hasOwnProperty.call(out, "SECRET_UNION"), false)
+  const renamed = Object.keys(out).find((key) => PLACEHOLDER_RE.test(key))
+  assert.ok(renamed, "the secret key must be renamed to a placeholder")
+  assert.equal(out[renamed], "clean")
+  assert.match(out.note, PLACEHOLDER_RE)
+  assert.equal(out.source.url, "https://example.test/a.png")
+  // The known shape is kept by reference on the copy too (verified, not assumed).
+  assert.equal(out.source, sourceRef)
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+})
+
+/**
+ * Object-form `message.content` (not an array). A part-shaped object (`type` is a
+ * string) is dispatched like an array entry; any other object is walked as payload.
+ */
+test("object-form content that is a media part keeps its asset class", () => {
+  const asset = new MediaAsset({ type: "url", url: "https://example.test/a.png" })
+  const content = { type: "media", media: asset, filename: "SECRET_UNION.png", note: "SECRET_UNION" }
+  const messages = [{ role: "user", content }]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track))
+
+  const out = messages[0].content
+  assert.equal(out, content)
+  assert.ok(out.media instanceof MediaAsset)
+  assert.equal(out.media, asset)
+  assert.equal(typeof out.media.toJSON, "function")
+  assert.match(out.filename, PLACEHOLDER_RE)
+  assert.match(out.note, PLACEHOLDER_RE)
+  assert.equal(out.media.source.url, "https://example.test/a.png")
+})
+
+test("object-form content that is not part-shaped is still walked as payload", () => {
+  const content = { SECRET_UNION: "SECRET_UNION", nested: { note: "SECRET_UNION" } }
+  const messages = [{ role: "user", content }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const out = messages[0].content
+  assert.equal(Object.prototype.hasOwnProperty.call(out, "SECRET_UNION"), false)
+  assert.doesNotMatch(JSON.stringify(out), /SECRET_UNION/)
+})
+
+test("object-form content with a tool-call part masks its input", () => {
+  const messages = [
+    { role: "assistant", content: { type: "tool-call", id: "c1", name: "bash", input: { command: "echo SECRET_UNION" } } },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const out = messages[0].content
+  assert.equal(out.type, "tool-call")
+  assert.equal(out.name, "bash")
+  assert.doesNotMatch(JSON.stringify(out.input), /SECRET_UNION/)
 })
 
 /** `redactSystem` rewrite: bare strings, frozen arrays, extra fields and frozen requests. */
