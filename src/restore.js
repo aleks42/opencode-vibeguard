@@ -10,9 +10,11 @@ function escapeRegex(value) {
  * @param {string} prefix
  */
 function parseCategory(placeholder, prefix) {
-  const re = new RegExp(`^${escapeRegex(prefix)}(.+)_[a-f0-9A-F]{12}(?:_\\d+)?__$`)
+  // `i` flag: the placeholder may have been retyped in another case, and the
+  // reported category must stay canonical (uppercase), matching what generated it.
+  const re = new RegExp(`^${escapeRegex(prefix)}(.+)_[a-f0-9A-F]{12}(?:_\\d+)?__$`, "i")
   const m = re.exec(placeholder)
-  return m ? m[1] : "TEXT"
+  return m ? m[1].toUpperCase() : "TEXT"
 }
 
 /**

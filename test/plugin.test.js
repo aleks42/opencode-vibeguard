@@ -162,6 +162,39 @@ test("context hook redacts the transcript and tool hook restores real args", asy
   })
 })
 
+test("a retyped placeholder still reaches the tool as the real value", async () => {
+  // End-to-end through the plugin's own hooks, reproducing the reported bug: the
+  // model retypes the placeholder in lowercase while building a path, and before
+  // the fix the tool received the literal placeholder (a 404 on the folder).
+  await withProject(ENABLED_CONFIG, async (dir) => {
+    const ctx = makeContext(dir)
+    await plugin.setup(ctx)
+
+    const contextEvent = {
+      sessionID: "ses_retyped",
+      system: [],
+      messages: [{ role: "user", content: [{ type: "text", text: "open SECRET_UNIFORM" }] }],
+    }
+    await ctx.sessionHooks.get("context")(contextEvent)
+
+    const placeholder = contextEvent.messages[0].content[0].text.match(/__VG_TEST_[0-9a-f]{12}__/)[0]
+    const retyped = placeholder.toLowerCase()
+
+    const toolEvent = {
+      tool: "bash",
+      sessionID: "ses_retyped",
+      agent: "build",
+      messageID: "msg_1",
+      id: "call_1",
+      input: { command: `ls ${retyped}.bcl` },
+    }
+    await ctx.toolHooks.get("execute.before")(toolEvent)
+
+    assert.equal(toolEvent.input.command, "ls SECRET_UNIFORM.bcl")
+    assert.doesNotMatch(toolEvent.input.command, /__vg_test_/i)
+  })
+})
+
 test("per-session placeholder maps stay isolated", async () => {
   await withProject(ENABLED_CONFIG, async (dir) => {
     const ctx = makeContext(dir)

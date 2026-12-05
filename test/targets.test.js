@@ -293,15 +293,30 @@ test("frozen args keep their identity when nothing needs restoring", () => {
 const KNOWN_REDACTED_PARTS = ["text", "tool-call", "tool-result", "reasoning", "compaction"]
 const KNOWN_SKIPPED_PARTS = ["media", "effort"]
 
-test("V2 ContentPart union: every known type is either redacted or a deliberate skip", () => {
-  for (const type of [...KNOWN_REDACTED_PARTS, ...KNOWN_SKIPPED_PARTS]) {
+test("V2 ContentPart union: declared classification matches observed behaviour", () => {
+  const redact = (type) => {
     const part = makePart(type)
     assert.ok(part, `missing fixture for ContentPart type: ${type}`)
+    const before = JSON.stringify(part)
+    const messages = [{ role: "user", content: [part] }]
+    redactRequest({ system: [], messages }, makePatterns(), makeSession(), () => {})
+    return { before, after: JSON.stringify(messages[0].content[0]) }
   }
-  assert.deepEqual(
-    [...KNOWN_REDACTED_PARTS, ...KNOWN_SKIPPED_PARTS].sort(),
-    ["compaction", "effort", "media", "reasoning", "text", "tool-call", "tool-result"],
-  )
+
+  for (const type of KNOWN_REDACTED_PARTS) {
+    const { before, after } = redact(type)
+    assert.notEqual(after, before, `part ${type} is declared redacted but was left untouched`)
+  }
+
+  for (const type of KNOWN_SKIPPED_PARTS) {
+    const { before, after } = redact(type)
+    assert.equal(after, before, `part ${type} is declared a deliberate skip but was modified`)
+  }
+
+  // A type cannot be both redacted and skipped: that would make the branch order,
+  // not the classification, decide what happens.
+  const overlap = KNOWN_REDACTED_PARTS.filter((type) => KNOWN_SKIPPED_PARTS.includes(type))
+  assert.deepEqual(overlap, [], `types classified both ways: ${overlap.join(", ")}`)
 })
 
 test("known text-bearing parts are redacted", () => {
@@ -385,6 +400,117 @@ test("fail-closed walks non-plain nested objects (class instances)", () => {
   const part = messages[0].content[0]
   assert.match(part.asset.url, PLACEHOLDER_RE)
   assert.match(part.list[0].url, PLACEHOLDER_RE)
+})
+
+test("fail-closed masks a class instance passed as tool-call input", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  class ToolArgs {
+    constructor(command) {
+      this.command = command
+      this.cwd = "/work"
+    }
+  }
+  const messages = [
+    { role: "assistant", content: [{ type: "tool-call", id: "c1", name: "bash", input: new ToolArgs("echo SECRET_UNION") }] },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  const input = messages[0].content[0].input
+  assert.match(input.command, PLACEHOLDER_RE)
+  assert.equal(input.cwd, "/work")
+  assert.doesNotMatch(JSON.stringify(input), /SECRET_UNION/)
+})
+
+test("plain object tool-call input is still masked in place and keeps its identity", () => {
+  const originalInput = { command: "echo SECRET_UNION", nested: { path: "a.txt" } }
+  const messages = [
+    { role: "assistant", content: [{ type: "tool-call", id: "c1", name: "bash", input: originalInput }] },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.equal(messages[0].content[0].input, originalInput)
+  assert.match(originalInput.command, PLACEHOLDER_RE)
+  assert.equal(originalInput.nested.path, "a.txt")
+})
+
+test("plain array tool-call input keeps its identity and is masked in place", () => {
+  const originalInput = ["SECRET_UNION", { note: "x SECRET_UNION" }]
+  const messages = [
+    { role: "assistant", content: [{ type: "tool-call", id: "c1", name: "bash", input: originalInput }] },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.equal(messages[0].content[0].input, originalInput)
+  assert.match(originalInput[0], PLACEHOLDER_RE)
+  assert.match(originalInput[1].note, PLACEHOLDER_RE)
+})
+
+test("fail-closed masks a class instance used as a json tool-result value", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  class SearchResult {
+    constructor(line) {
+      this.hits = [{ line, file: "a.txt" }]
+      this.total = 1
+    }
+  }
+  const messages = [
+    {
+      role: "tool",
+      content: [{ type: "tool-result", id: "r1", name: "grep", result: { type: "json", value: new SearchResult("SECRET_UNION") } }],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  const value = messages[0].content[0].result.value
+  assert.match(value.hits[0].line, PLACEHOLDER_RE)
+  assert.equal(value.hits[0].file, "a.txt")
+  assert.equal(value.total, 1)
+  assert.doesNotMatch(JSON.stringify(value), /SECRET_UNION/)
+})
+
+test("fail-closed masks every class instance in an array json tool-result value", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  class Hit {
+    constructor(line) {
+      this.line = line
+    }
+  }
+  const messages = [
+    {
+      role: "tool",
+      content: [
+        { type: "tool-result", id: "r1", name: "grep", result: { type: "json", value: [new Hit("SECRET_UNION"), new Hit("clean")] } },
+      ],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  const value = messages[0].content[0].result.value
+  assert.match(value[0].line, PLACEHOLDER_RE)
+  assert.equal(value[1].line, "clean")
+})
+
+test("a plain object json tool-result value is still masked", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const messages = [
+    {
+      role: "tool",
+      content: [{ type: "tool-result", id: "r1", name: "grep", result: { type: "json", value: { hits: [{ line: "SECRET_UNION" }] } } }],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  assert.match(messages[0].content[0].result.value.hits[0].line, PLACEHOLDER_RE)
 })
 
 test("fail-closed keeps identifier keys at the part root but masks them in nested payload", () => {
@@ -590,6 +716,1792 @@ test("a malformed pattern rule does not disable the other rules", () => {
   redactRequest({ system: [], messages }, patterns, session, track)
 
   assert.match(messages[0].content[0].text, PLACEHOLDER_RE)
+})
+
+test("accessor property returning a fresh object is masked, not passed through", () => {
+  // A getter can return a new object on every read, so an in-place walk would
+  // mask a value that is never written back. The copy path must be taken.
+  const session = makeSession()
+  const { track } = makeTrack()
+  const obj = {}
+  Object.defineProperty(obj, "command", { get: () => ({ x: "echo SECRET_UNION" }), enumerable: true })
+  const input = { args: obj }
+  const messages = [{ role: "assistant", content: [{ type: "tool-call", id: "c1", name: "bash", input }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+})
+
+test("accessor property returning a secret string is masked", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const input = {}
+  Object.defineProperty(input, "command", { get: () => "echo SECRET_UNION", enumerable: true })
+  const messages = [{ role: "assistant", content: [{ type: "tool-call", id: "c1", name: "bash", input }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+  assert.match(messages[0].content[0].input.command, PLACEHOLDER_RE)
+})
+
+test("accessor pair (getter and setter) holding a secret is masked", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  let stored = "echo SECRET_UNION"
+  const input = {}
+  Object.defineProperty(input, "command", {
+    get: () => stored,
+    set: (value) => {
+      stored = value
+    },
+    enumerable: true,
+  })
+  const messages = [{ role: "assistant", content: [{ type: "tool-call", id: "c1", name: "bash", input }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+  assert.match(messages[0].content[0].input.command, PLACEHOLDER_RE)
+})
+
+test("plain tool-call input without accessors is still masked in place (regression)", () => {
+  const originalInput = { command: "echo SECRET_UNION", nested: { note: "SECRET_UNION" } }
+  const messages = [{ role: "assistant", content: [{ type: "tool-call", id: "c1", name: "bash", input: originalInput }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.equal(messages[0].content[0].input, originalInput)
+  assert.match(originalInput.command, PLACEHOLDER_RE)
+  assert.match(originalInput.nested.note, PLACEHOLDER_RE)
+})
+
+test("content tool-result with a non-array value does not leak", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const messages = [{ role: "tool", content: [{ type: "tool-result", id: "r1", name: "x", result: { type: "content", value: "SECRET_UNION" } }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+})
+
+test("content tool-result masks every string field of an entry, not only text/uri/name", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const messages = [
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          id: "r1",
+          name: "x",
+          result: { type: "content", value: [{ text: "ok", description: "SECRET_UNION" }] },
+        },
+      ],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  const entry = messages[0].content[0].result.value[0]
+  assert.equal(entry.text, "ok")
+  assert.match(entry.description, PLACEHOLDER_RE)
+})
+
+test("content tool-result masks a bare string array entry", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const messages = [{ role: "tool", content: [{ type: "tool-result", id: "r1", name: "x", result: { type: "content", value: ["SECRET_UNION"] } }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  assert.match(messages[0].content[0].result.value[0], PLACEHOLDER_RE)
+})
+
+test("text tool-result with a text field but no value does not leak", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const messages = [{ role: "tool", content: [{ type: "tool-result", id: "r1", name: "x", result: { type: "text", text: "SECRET_UNION" } }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+  assert.match(messages[0].content[0].result.text, PLACEHOLDER_RE)
+})
+
+test("known tool-result shape masks an extra nested meta object", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const messages = [
+    {
+      role: "tool",
+      content: [{ type: "tool-result", id: "r1", name: "x", result: { type: "text", value: "ok", meta: { note: "SECRET_UNION" } } }],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  const result = messages[0].content[0].result
+  assert.equal(result.value, "ok")
+  assert.match(result.meta.note, PLACEHOLDER_RE)
+})
+
+test("unknown tool-result type fails closed and masks the whole result", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const messages = [{ role: "tool", content: [{ type: "tool-result", id: "r1", name: "x", result: { type: "future", body: "SECRET_UNION" } }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+  assert.match(messages[0].content[0].result.body, PLACEHOLDER_RE)
+})
+
+test("known tool-result shapes keep working after the fail-closed changes (regression)", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const messages = [
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          id: "r1",
+          name: "grep",
+          result: { type: "json", value: { hits: [{ line: "SECRET_UNION" }] } },
+        },
+        {
+          type: "tool-result",
+          id: "r2",
+          name: "list",
+          result: { type: "content", value: [{ text: "SECRET_UNION", uri: "SECRET_UNION", mime: "text/plain" }] },
+        },
+      ],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  const [json, content] = messages[0].content
+  assert.match(json.result.value.hits[0].line, PLACEHOLDER_RE)
+  assert.equal(json.result.type, "json")
+  assert.match(content.result.value[0].text, PLACEHOLDER_RE)
+  assert.match(content.result.value[0].uri, PLACEHOLDER_RE)
+  assert.equal(content.result.value[0].mime, "text/plain")
+})
+
+test("proxy tool-call input is masked via the copy path, not passed through", () => {
+  // A Proxy can return a fresh secret on every read while looking like a plain
+  // object, so the in-place walk would never write the masked value back.
+  const session = makeSession()
+  const { track } = makeTrack()
+  const proxied = new Proxy(
+    { command: "clean" },
+    {
+      get(target, key, receiver) {
+        if (key === "command") return "SECRET_UNION"
+        return Reflect.get(target, key, receiver)
+      },
+    },
+  )
+  const messages = [{ role: "assistant", content: [{ type: "tool-call", id: "c1", name: "bash", input: proxied }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  const part = messages[0].content[0]
+  assert.notEqual(part.input, proxied)
+  assert.match(part.input.command, PLACEHOLDER_RE)
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+})
+
+test("proxy nested inside tool-call input is masked and does not leak", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const proxied = new Proxy(
+    { line: "clean" },
+    {
+      get(target, key, receiver) {
+        if (key === "line") return "SECRET_UNION"
+        return Reflect.get(target, key, receiver)
+      },
+    },
+  )
+  const messages = [
+    { role: "assistant", content: [{ type: "tool-call", id: "c1", name: "bash", input: { args: proxied, cwd: "/work" } }] },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  const input = messages[0].content[0].input
+  assert.match(input.args.line, PLACEHOLDER_RE)
+  assert.equal(input.cwd, "/work")
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+})
+
+test("plain tool-call input is still mutated in place (no regression to the copy path)", () => {
+  const originalInput = { command: "echo SECRET_UNION" }
+  const messages = [{ role: "assistant", content: [{ type: "tool-call", id: "c1", name: "bash", input: originalInput }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.strictEqual(messages[0].content[0].input, originalInput)
+  assert.match(originalInput.command, PLACEHOLDER_RE)
+})
+
+test("frozen content array with an unknown part is replaced without leaking", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const frozen = Object.freeze([{ type: "future-part", text: "SECRET_UNION" }])
+  const messages = [{ role: "user", content: frozen }]
+  const request = { system: [], messages }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  // The frozen array is replaced by a mutable copy; identity is not preserved.
+  assert.notStrictEqual(messages[0].content, frozen)
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(messages[0].content.length, 1)
+  assert.equal(messages[0].content[0].type, "future-part")
+  assert.match(messages[0].content[0].text, PLACEHOLDER_RE)
+})
+
+test("frozen system array with an unknown part is replaced without leaking", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const frozen = Object.freeze([{ type: "attachment", text: "SECRET_UNION" }])
+  const request = { system: frozen, messages: [] }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  // The frozen array is replaced by a mutable copy; identity is not preserved.
+  assert.notStrictEqual(request.system, frozen)
+  assert.equal(Object.isFrozen(request.system), false)
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(request.system.length, 1)
+  assert.equal(request.system[0].type, "attachment")
+  assert.match(request.system[0].text, PLACEHOLDER_RE)
+})
+
+test("frozen content array with a known text part does not throw and masks in place", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const frozen = Object.freeze([{ type: "text", text: "SECRET_UNION" }])
+  const messages = [{ role: "user", content: frozen }]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), session, track))
+
+  assert.strictEqual(messages[0].content, frozen)
+  assert.doesNotMatch(JSON.stringify(messages[0].content), /SECRET_UNION/)
+  assert.match(frozen[0].text, PLACEHOLDER_RE)
+})
+
+test("tool-result with a string result is masked and keeps the placeholder shape", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const messages = [
+    { role: "tool", content: [{ type: "tool-result", id: "r1", name: "x", result: "echo SECRET_UNION" }] },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  const result = messages[0].content[0].result
+  assert.match(result, PLACEHOLDER_RE)
+  assert.match(result, /^echo __VG_TEST_[0-9a-f]{12}__$/)
+  assert.doesNotMatch(result, /SECRET_UNION/)
+})
+
+test("tool-result with an empty string result stays empty", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const messages = [{ role: "tool", content: [{ type: "tool-result", id: "r1", name: "x", result: "" }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  assert.equal(messages[0].content[0].result, "")
+})
+
+test("frozen message with frozen content is replaced by a masked copy and stays frozen", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const message = Object.freeze({ role: "user", content: Object.freeze(["SECRET_UNION"]) })
+  const messages = [message]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), session, track))
+
+  // The frozen message cannot be written, so the entry in `messages` is replaced.
+  assert.equal(Object.isFrozen(message), true)
+  assert.equal(message.content[0], "SECRET_UNION")
+  assert.doesNotMatch(JSON.stringify(messages), /SECRET_UNION/)
+  assert.match(messages[0].content[0], PLACEHOLDER_RE)
+})
+
+test("frozen messages array with a frozen content array does not throw", () => {
+  // Known limitation: when the `messages` array itself is frozen there is nowhere
+  // to write the masked copy, so only the absence of an exception is asserted.
+  const session = makeSession()
+  const { track } = makeTrack()
+  const messages = Object.freeze([{ role: "user", content: Object.freeze(["SECRET_UNION"]) }])
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), session, track))
+})
+
+/**
+ * Extra (non-protocol) fields on known parts. The branch masks its main field;
+ * every other string/object field is masked too, except `IDENTIFIER_KEYS`.
+ */
+test("text part masks an extra string field next to a clean text", () => {
+  const messages = [{ role: "user", content: [{ type: "text", text: "clean", extra: "SECRET_UNION" }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.match(part.extra, PLACEHOLDER_RE)
+  assert.equal(part.text, "clean")
+})
+
+test("reasoning part masks an extra string field next to a clean text", () => {
+  const messages = [{ role: "assistant", content: [{ type: "reasoning", text: "clean", extra: "SECRET_UNION" }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.match(part.extra, PLACEHOLDER_RE)
+  assert.equal(part.text, "clean")
+})
+
+test("compaction part masks an extra string field next to a clean text", () => {
+  const messages = [{ role: "user", content: [{ type: "compaction", text: "clean", extra: "SECRET_UNION" }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.match(part.extra, PLACEHOLDER_RE)
+  assert.equal(part.text, "clean")
+})
+
+test("text part masks an extra object field, leaving the text untouched", () => {
+  const messages = [{ role: "user", content: [{ type: "text", text: "clean", meta: { note: "SECRET_UNION" } }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.match(part.meta.note, PLACEHOLDER_RE)
+  assert.equal(part.text, "clean")
+})
+
+test("tool-call masks an extra field and keeps a clean input string", () => {
+  const messages = [
+    { role: "assistant", content: [{ type: "tool-call", id: "c1", name: "bash", input: "clean", note: "SECRET_UNION" }] },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.match(part.note, PLACEHOLDER_RE)
+  assert.equal(part.input, "clean")
+})
+
+test("tool-result masks an extra field and keeps a clean result value", () => {
+  const messages = [
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          id: "r1",
+          name: "read",
+          result: { type: "text", value: "clean" },
+          note: "SECRET_UNION",
+        },
+      ],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.match(part.note, PLACEHOLDER_RE)
+  assert.equal(part.result.value, "clean")
+})
+
+test("identifier keys on a known part root are kept even when they look like a placeholder", () => {
+  const messages = [{ role: "user", content: [{ type: "text", text: "hello", id: "550e8400-e29b-41d4-a716-446655440000" }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.equal(part.id, "550e8400-e29b-41d4-a716-446655440000")
+  assert.equal(part.text, "hello")
+})
+
+test("tool-result content entry keeps clean mime and uri fields", () => {
+  const messages = [
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          id: "r1",
+          name: "list",
+          result: { type: "content", value: [{ text: "ok", mime: "text/plain", uri: "file:///a" }] },
+        },
+      ],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const entry = messages[0].content[0].result.value[0]
+  assert.equal(entry.text, "ok")
+  assert.equal(entry.mime, "text/plain")
+  assert.equal(entry.uri, "file:///a")
+})
+
+test("media part is still skipped: an extra secret field is deliberately left as is", () => {
+  // Policy pin: `media` is a deliberate skip. If this policy changes, this test must change with it.
+  const messages = [{ role: "user", content: [{ type: "media", text: "SECRET_UNION" }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.equal(messages[0].content[0].text, "SECRET_UNION")
+})
+
+/** `redactSystem` rewrite: bare strings, frozen arrays, extra fields and frozen requests. */
+test("system text part is masked", () => {
+  const system = [{ type: "text", text: "SECRET_UNION" }]
+
+  redactRequest({ system, messages: [] }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.match(system[0].text, PLACEHOLDER_RE)
+})
+
+test("bare string system entry is masked", () => {
+  const request = { system: ["SECRET_UNION"], messages: [] }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.match(request.system[0], PLACEHOLDER_RE)
+})
+
+test("frozen system array with a bare string is replaced by a masked copy", () => {
+  const frozenArray = Object.freeze(["SECRET_UNION"])
+  const request = { system: frozenArray, messages: [] }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), makeTrack().track))
+
+  assert.notEqual(request.system, frozenArray)
+  assert.match(request.system[0], PLACEHOLDER_RE)
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+})
+
+test("frozen system array with an object part is masked in place", () => {
+  const part = { type: "text", text: "SECRET_UNION" }
+  const frozenArray = Object.freeze([part])
+  const request = { system: frozenArray, messages: [] }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), makeTrack().track))
+
+  assert.equal(request.system, frozenArray)
+  assert.equal(request.system[0], part)
+  assert.match(part.text, PLACEHOLDER_RE)
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+})
+
+test("system text part masks an extra field", () => {
+  const system = [{ type: "text", text: "clean", tool: "SECRET_UNION" }]
+
+  redactRequest({ system, messages: [] }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.match(system[0].tool, PLACEHOLDER_RE)
+  assert.equal(system[0].text, "clean")
+})
+
+test("frozen request with a mutable system array has its system part masked in place", () => {
+  const part = { type: "text", text: "SECRET_UNION" }
+  const originalSystem = [part]
+  const request = Object.freeze({ system: originalSystem, messages: [] })
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), makeTrack().track))
+
+  assert.equal(request.system, originalSystem)
+  assert.equal(request.system[0], part)
+  assert.match(part.text, PLACEHOLDER_RE)
+})
+
+test("regression: a clean system array is not replaced", () => {
+  const originalSystem = [{ type: "text", text: "nothing secret here" }]
+  const request = { system: originalSystem, messages: [] }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.equal(request.system, originalSystem)
+  assert.equal(request.system[0].text, "nothing secret here")
+})
+
+/**
+ * `text` fields that are not strings (object, array, class instance, frozen).
+ * Previously a non-string `text` was skipped silently; it must now be walked.
+ */
+test("text part with an object text field does not leak the secret", () => {
+  const messages = [
+    { role: "user", content: [{ type: "text", text: { inner: "SECRET_UNION", note: "clean" } }] },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+  assert.match(part.text.inner, PLACEHOLDER_RE)
+  assert.equal(part.text.note, "clean")
+  assert.equal(part.type, "text")
+})
+
+test("text part with an array text field does not leak the secret", () => {
+  const messages = [{ role: "user", content: [{ type: "text", text: ["SECRET_UNION", "clean"] }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+  assert.match(part.text[0], PLACEHOLDER_RE)
+  assert.equal(part.text[1], "clean")
+  assert.equal(part.type, "text")
+})
+
+test("text part with a class instance text field does not leak the secret", () => {
+  class Note {
+    constructor(body) {
+      this.body = body
+      this.lang = "en"
+    }
+  }
+  const messages = [{ role: "user", content: [{ type: "text", text: new Note("SECRET_UNION") }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+  assert.match(part.text.body, PLACEHOLDER_RE)
+  assert.equal(part.text.lang, "en")
+})
+
+test("reasoning part with an object text field does not leak the secret", () => {
+  const messages = [
+    {
+      role: "assistant",
+      content: [{ type: "reasoning", text: { inner: "SECRET_UNION" }, encrypted: "opaque-blob" }],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+  assert.match(part.text.inner, PLACEHOLDER_RE)
+  assert.equal(part.encrypted, "opaque-blob")
+})
+
+test("compaction part with an object text field does not leak the secret", () => {
+  const messages = [
+    {
+      role: "user",
+      content: [{ type: "compaction", provider: "custom-provider", text: { inner: "SECRET_UNION" } }],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+  assert.match(part.text.inner, PLACEHOLDER_RE)
+  assert.equal(part.provider, "custom-provider")
+})
+
+test("system text part with an object text field does not leak the secret", () => {
+  const system = [{ type: "text", text: { inner: "SECRET_UNION" } }]
+
+  redactRequest({ system, messages: [] }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(system), /SECRET_UNION/)
+  assert.match(system[0].text.inner, PLACEHOLDER_RE)
+  assert.equal(system[0].type, "text")
+})
+
+test("frozen object in a text field does not throw and does not leak", () => {
+  const messages = [{ role: "user", content: [{ type: "text", text: Object.freeze({ inner: "SECRET_UNION" }) }] }]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track))
+
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+  assert.match(JSON.stringify(messages[0].content[0]), PLACEHOLDER_RE)
+})
+
+test("regression: a string text part is masked in place and keeps its id", () => {
+  const part = { type: "text", text: "hello", id: "abc" }
+  const messages = [{ role: "user", content: [part] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.equal(messages[0].content[0], part)
+  assert.equal(part.text, "hello")
+  assert.equal(part.id, "abc")
+})
+
+test("regression: a clean string system text part is not replaced", () => {
+  const originalSystem = [{ type: "text", text: "hello" }]
+  const request = { system: originalSystem, messages: [] }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.equal(request.system, originalSystem)
+  assert.equal(request.system[0].text, "hello")
+})
+
+/**
+ * `toJSON` is a serialization hook: a custom one re-emits whatever it returns, so
+ * the original secret can reappear on the wire even when the in-place walk masked
+ * the own data. Anything carrying one must take the copy path, which drops callables.
+ */
+test("part with an own toJSON does not leak through serialization", () => {
+  const messages = [
+    {
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: "clean",
+          toJSON() {
+            return { x: "SECRET_UNION" }
+          },
+        },
+      ],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+  assert.equal(part.type, "text")
+  assert.equal(part.text, "clean")
+})
+
+test("part whose toJSON is inherited from a prototype is replaced by a copy without it", () => {
+  class Part {
+    constructor() {
+      this.type = "text"
+      this.text = "clean"
+    }
+
+    toJSON() {
+      return { x: "SECRET_UNION" }
+    }
+  }
+  const original = new Part()
+  const messages = [{ role: "user", content: [original] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.notEqual(part, original)
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+  assert.deepEqual(part, { type: "text", text: "clean" })
+})
+
+test("toJSON nested inside a plain tool-call input does not leak and keeps clean siblings", () => {
+  const messages = [
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "tool-call",
+          id: "c1",
+          name: "bash",
+          input: {
+            args: {
+              toJSON() {
+                return { x: "SECRET_UNION" }
+              },
+              clean: "ok",
+            },
+          },
+        },
+      ],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const input = messages[0].content[0].input
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+  assert.equal(input.args.clean, "ok")
+  assert.equal(typeof input.args.toJSON, "undefined")
+})
+
+test("toJSON inside a json tool-result value does not leak", () => {
+  const messages = [
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          id: "r1",
+          name: "bash",
+          result: {
+            type: "json",
+            value: {
+              toJSON() {
+                return "SECRET_UNION"
+              },
+            },
+          },
+        },
+      ],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+})
+
+test("toJSON on a tool-result itself is replaced by a masked copy without it", () => {
+  const messages = [
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          id: "r1",
+          name: "bash",
+          result: {
+            type: "text",
+            value: "clean",
+            toJSON() {
+              return "SECRET_UNION"
+            },
+          },
+        },
+      ],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const result = messages[0].content[0].result
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+  assert.equal(result.type, "text")
+  assert.equal(result.value, "clean")
+})
+
+test("toJSON nested in a system part field does not leak", () => {
+  const system = [
+    {
+      type: "text",
+      text: "clean",
+      meta: {
+        toJSON() {
+          return { x: "SECRET_UNION" }
+        },
+        note: "ok",
+      },
+    },
+  ]
+
+  redactRequest({ system, messages: [] }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(system), /SECRET_UNION/)
+  assert.equal(system[0].text, "clean")
+  assert.equal(system[0].meta.note, "ok")
+})
+
+test("regression: a part without toJSON is still masked in place and keeps its identity", () => {
+  const part = { type: "text", text: "SECRET_UNION" }
+  const messages = [{ role: "user", content: [part] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.equal(messages[0].content[0], part)
+  assert.match(part.text, PLACEHOLDER_RE)
+})
+
+/**
+ * Identifier keys (`id`, `name`, `mime`, ...) are protocol identity only while the
+ * value is a scalar. A container parked under one is payload and must be masked.
+ */
+test("tool-call container under id does not leak", () => {
+  const messages = [
+    {
+      role: "assistant",
+      content: [{ type: "tool-call", id: { deep: "SECRET_UNION" }, name: "b", input: "clean" }],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+  assert.match(part.id.deep, PLACEHOLDER_RE)
+  assert.equal(part.name, "b")
+  assert.equal(part.input, "clean")
+})
+
+test("tool-result container under name does not leak", () => {
+  const messages = [
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          id: "r1",
+          name: { deep: "SECRET_UNION" },
+          result: { type: "text", value: "clean" },
+        },
+      ],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+  assert.match(part.name.deep, PLACEHOLDER_RE)
+  assert.equal(part.result.value, "clean")
+})
+
+test("content tool-result entry with an object mime does not leak", () => {
+  const messages = [
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          id: "r1",
+          name: "list",
+          result: { type: "content", value: [{ text: "ok", mime: { deep: "SECRET_UNION" } }] },
+        },
+      ],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const entry = messages[0].content[0].result.value[0]
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+  assert.match(entry.mime.deep, PLACEHOLDER_RE)
+  assert.equal(entry.text, "ok")
+})
+
+test("regression: scalar identifier keys on a text part are left untouched", () => {
+  const part = { type: "text", text: "hello", id: "abc", mime: "text/plain" }
+  const messages = [{ role: "user", content: [part] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.equal(messages[0].content[0], part)
+  assert.equal(part.id, "abc")
+  assert.equal(part.mime, "text/plain")
+  assert.equal(part.text, "hello")
+})
+
+/**
+ * `toJSON` on structural containers (request, messages, content, system, message).
+ * These are walked in place, so a hook on them would re-emit the original secret.
+ */
+test("toJSON on a content array is stripped and the content survives", () => {
+  const content = [{ type: "text", text: "clean" }]
+  content.toJSON = () => "SECRET_UNION"
+  const request = { system: [], messages: [{ role: "user", content }] }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  const out = request.messages[0].content
+  assert.ok(Array.isArray(out))
+  assert.equal(out.length, 1)
+  assert.equal(out[0].type, "text")
+  assert.equal(out[0].text, "clean")
+})
+
+test("toJSON on the messages array is stripped and the array keeps its length", () => {
+  const messages = [{ role: "u", content: [{ type: "text", text: "clean" }] }]
+  messages.toJSON = () => "SECRET_UNION"
+  const request = { system: [], messages }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.ok(Array.isArray(request.messages))
+  assert.equal(request.messages.length, 1)
+  assert.equal(request.messages[0].role, "u")
+  assert.equal(request.messages[0].content[0].text, "clean")
+})
+
+test("toJSON on the request object itself does not throw and does not leak", () => {
+  const request = {
+    system: [],
+    messages: [{ role: "user", content: [{ type: "text", text: "clean" }] }],
+    toJSON: () => "SECRET_UNION",
+  }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), makeTrack().track))
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(request.messages.length, 1)
+  assert.equal(request.messages[0].content[0].text, "clean")
+})
+
+test("toJSON on the system array is stripped and the system part survives", () => {
+  const system = [{ type: "text", text: "clean" }]
+  system.toJSON = () => "SECRET_UNION"
+  const request = { system, messages: [] }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(request.system.length, 1)
+  assert.equal(request.system[0].type, "text")
+  assert.equal(request.system[0].text, "clean")
+})
+
+test("toJSON as an own property of a message object does not leak and keeps role", () => {
+  const messages = [
+    {
+      role: "u",
+      content: [{ type: "text", text: "clean" }],
+      toJSON: () => "SECRET_UNION",
+    },
+  ]
+  const request = { system: [], messages }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(request.messages[0].role, "u")
+  assert.equal(request.messages[0].content[0].text, "clean")
+})
+
+test("toJSON inherited from a message class prototype does not leak and keeps role and content", () => {
+  class Msg {
+    constructor() {
+      this.role = "u"
+      this.content = [{ type: "text", text: "clean" }]
+    }
+
+    toJSON() {
+      return "SECRET_UNION"
+    }
+  }
+  const request = { system: [], messages: [new Msg()] }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(request.messages[0].role, "u")
+  assert.ok(Array.isArray(request.messages[0].content))
+  assert.equal(request.messages[0].content[0].type, "text")
+  assert.equal(request.messages[0].content[0].text, "clean")
+})
+
+test("regression: a request without toJSON keeps the identity of messages, message and content", () => {
+  const content = [{ type: "text", text: "clean" }]
+  const message = { role: "user", content }
+  const messages = [message]
+  const request = { system: [], messages }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.equal(request.messages, messages)
+  assert.equal(request.messages[0], message)
+  assert.equal(request.messages[0].content, content)
+})
+
+test("regression: secrets in system and text parts are both masked alongside the new strip calls", () => {
+  const system = [{ type: "text", text: "key SECRET_UNION" }]
+  const messages = [{ role: "user", content: [{ type: "text", text: "use SECRET_UNION" }] }]
+
+  redactRequest({ system, messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.match(system[0].text, PLACEHOLDER_RE)
+  assert.match(messages[0].content[0].text, PLACEHOLDER_RE)
+  assert.doesNotMatch(JSON.stringify({ system, messages }), /SECRET_UNION/)
+})
+
+// Deeply frozen structures: a frozen part inside a frozen container. These used
+// to leak because the in-place write failed silently; now the container chain is
+// copied and the original frozen objects are never mutated.
+
+test("deep frozen: a frozen text part inside a frozen content array is masked without mutating the original", () => {
+  const part = Object.freeze({ type: "text", text: "SECRET_UNION" })
+  const content = Object.freeze([part])
+  const messages = [{ role: "user", content }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify({ system: [], messages }), /SECRET_UNION/)
+  assert.notStrictEqual(messages[0].content, content)
+  assert.match(messages[0].content[0].text, PLACEHOLDER_RE)
+  assert.equal(part.text, "SECRET_UNION")
+})
+
+test("deep frozen: a frozen text part inside a frozen system array is masked without mutating the original", () => {
+  const part = Object.freeze({ type: "text", text: "SECRET_UNION" })
+  const system = Object.freeze([part])
+  const request = { system, messages: [] }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.notStrictEqual(request.system, system)
+  assert.match(request.system[0].text, PLACEHOLDER_RE)
+  assert.equal(part.text, "SECRET_UNION")
+})
+
+test("deep frozen: a fully frozen message inside a plain messages array does not leak", () => {
+  const message = Object.freeze({
+    role: "user",
+    content: Object.freeze([Object.freeze({ type: "text", text: "SECRET_UNION" })]),
+  })
+  const messages = [message]
+  const request = { system: [], messages }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.match(request.messages[0].content[0].text, PLACEHOLDER_RE)
+  assert.equal(message.content[0].text, "SECRET_UNION")
+})
+
+test("deep frozen: a frozen tool-call part with frozen input does not leak", () => {
+  const part = Object.freeze({
+    type: "tool-call",
+    id: "c1",
+    name: "bash",
+    input: Object.freeze({ command: "echo SECRET_UNION" }),
+  })
+  const messages = [{ role: "assistant", content: Object.freeze([part]) }]
+  const request = { system: [], messages }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.match(request.messages[0].content[0].input.command, /^echo __VG_TEST_[0-9a-f]{12}__$/)
+  assert.equal(part.input.command, "echo SECRET_UNION")
+})
+
+test("deep frozen: a frozen tool-result part with a frozen result does not leak", () => {
+  const part = Object.freeze({
+    type: "tool-result",
+    id: "r1",
+    name: "read",
+    result: Object.freeze({ type: "text", value: "SECRET_UNION" }),
+  })
+  const messages = [{ role: "tool", content: Object.freeze([part]) }]
+  const request = { system: [], messages }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.match(request.messages[0].content[0].result.value, PLACEHOLDER_RE)
+  assert.equal(part.result.value, "SECRET_UNION")
+})
+
+test("deep frozen: a frozen unknown part inside a frozen array does not leak", () => {
+  const part = Object.freeze({ type: "future-part", text: "SECRET_UNION" })
+  const messages = [{ role: "user", content: Object.freeze([part]) }]
+  const request = { system: [], messages }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(request.messages[0].content[0].type, "future-part")
+  assert.match(request.messages[0].content[0].text, PLACEHOLDER_RE)
+  assert.equal(part.text, "SECRET_UNION")
+})
+
+// KNOWN LIMITATION, not a masking guarantee: when the request object itself and
+// its `system` and `messages` arrays are all frozen there is nowhere to write the
+// masked copies. This test only pins that redaction does not throw. It does NOT
+// assert that the secret is masked; the secret remains in the frozen original.
+test("known limitation: a fully frozen request does not throw (no masking guarantee)", () => {
+  const message = Object.freeze({
+    role: "user",
+    content: Object.freeze([Object.freeze({ type: "text", text: "SECRET_UNION" })]),
+  })
+  const request = Object.freeze({
+    system: Object.freeze([]),
+    messages: Object.freeze([message]),
+  })
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), makeTrack().track))
+})
+
+test("frozen messages array is replaced by a masked copy written back to a mutable request", () => {
+  // Arrange: the messages array is frozen (so it must be copied), the request is not.
+  const messages = Object.freeze([
+    Object.freeze({
+      role: "user",
+      content: Object.freeze([Object.freeze({ type: "text", text: "SECRET_UNION" })]),
+    }),
+  ])
+  const request = { system: [], messages }
+
+  // Act
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  // Assert: the masked copy is written back, the frozen original is untouched.
+  assert.equal(JSON.stringify(request).includes("SECRET_UNION"), false)
+  assert.notEqual(request.messages, messages)
+  assert.equal(Object.isFrozen(request.messages), false)
+  assert.match(request.messages[0].content[0].text, PLACEHOLDER_RE)
+  assert.equal(messages[0].content[0].text, "SECRET_UNION")
+})
+
+test("non-enumerable nested toJSON is detected and does not re-expose the secret", () => {
+  // `JSON.stringify` calls a non-enumerable `toJSON`, but `Object.values` does not
+  // list it. Without the explicit `hasToJSON` check the container looks plain, goes
+  // through the in-place walk (which never visits the hook), and serialization
+  // would emit the original secret. That is why this check must exist on its own.
+  const session = makeSession()
+  const { track } = makeTrack()
+  const nested = {}
+  Object.defineProperty(nested, "toJSON", { value: () => "SECRET_UNION", enumerable: false })
+  const part = { type: "tool-call", id: "c1", name: "bash", input: { a: nested } }
+  const messages = [{ role: "assistant", content: [part] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  assert.doesNotMatch(JSON.stringify(messages), /SECRET_UNION/)
+  assert.equal(messages[0].content[0].type, "tool-call")
+  assert.equal(messages[0].content[0].id, "c1")
+  assert.equal(messages[0].content[0].name, "bash")
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0].input), /SECRET_UNION/)
+})
+
+test("function-valued property with its own toJSON does not re-expose the secret", () => {
+  // A plain function is dropped by `JSON.stringify` (`{cb: fn}` -> `{}`), but a
+  // function that carries its own `toJSON` is serialized through that hook. So a
+  // function-valued property must go to the copy path, which never carries callables.
+  const session = makeSession()
+  const { track } = makeTrack()
+  const fn = () => "x"
+  fn.toJSON = () => "SECRET_UNION"
+  const part = { type: "tool-call", id: "c1", name: "bash", input: { cb: fn } }
+  const messages = [{ role: "assistant", content: [part] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  assert.doesNotMatch(JSON.stringify(messages), /SECRET_UNION/)
+  assert.notEqual(typeof messages[0].content[0].input.cb, "function")
+  assert.equal(messages[0].content[0].id, "c1")
+  assert.equal(messages[0].content[0].name, "bash")
+})
+
+test("callable text field of a text part is replaced by null, not serialized through toJSON", () => {
+  const fn = () => "x"
+  fn.toJSON = () => "SECRET_UNION"
+  const messages = [{ role: "user", content: [{ type: "text", text: fn }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(messages), /SECRET_UNION/)
+  assert.equal(messages[0].content[0].text, null)
+  assert.equal(messages[0].content[0].type, "text")
+})
+
+test("callable input of a tool-call is replaced by null and keeps id and name", () => {
+  const fn = () => "x"
+  fn.toJSON = () => "SECRET_UNION"
+  const messages = [{ role: "assistant", content: [{ type: "tool-call", id: "c1", name: "bash", input: fn }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(messages), /SECRET_UNION/)
+  const part = messages[0].content[0]
+  assert.equal(part.input, null)
+  assert.equal(part.id, "c1")
+  assert.equal(part.name, "bash")
+})
+
+test("callable result of a tool-result and callable result.value are both replaced by null", () => {
+  const fn = () => "x"
+  fn.toJSON = () => "SECRET_UNION"
+  const fnValue = () => "x"
+  fnValue.toJSON = () => "SECRET_UNION"
+  const messages = [
+    {
+      role: "tool",
+      content: [
+        { type: "tool-result", id: "r1", name: "read", result: fn },
+        { type: "tool-result", id: "r2", name: "read", result: { type: "json", value: fnValue } },
+      ],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(messages), /SECRET_UNION/)
+  assert.equal(messages[0].content[0].result, null)
+  assert.equal(messages[0].content[1].result.value, null)
+  assert.equal(messages[0].content[0].id, "r1")
+  assert.equal(messages[0].content[1].id, "r2")
+})
+
+test("callable text field of a system part is replaced by null", () => {
+  const fn = () => "x"
+  fn.toJSON = () => "SECRET_UNION"
+  const request = { system: [{ type: "text", text: fn }], messages: [] }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(request.system[0].text, null)
+  assert.equal(request.system[0].type, "text")
+})
+
+test("callable element of a content array is replaced by null and the array keeps its length", () => {
+  const fn = () => "x"
+  fn.toJSON = () => "SECRET_UNION"
+  const messages = [{ role: "user", content: [fn] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(messages), /SECRET_UNION/)
+  assert.equal(messages[0].content.length, 1)
+  assert.equal(messages[0].content[0], null)
+})
+
+test("callables in a content tool-result entry and in a non-array content value do not leak", () => {
+  const fn = () => "x"
+  fn.toJSON = () => "SECRET_UNION"
+  const listed = {
+    role: "tool",
+    content: [
+      { type: "tool-result", id: "r1", name: "list", result: { type: "content", value: [{ text: "ok", extra: fn }] } },
+    ],
+  }
+  const scalar = {
+    role: "tool",
+    content: [
+      { type: "tool-result", id: "r2", name: "list", result: { type: "content", value: fn } },
+    ],
+  }
+  const messages = [...listed.content, ...scalar.content].map((part) => ({ role: "tool", content: [part] }))
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track))
+
+  const entry = messages[0].content[0].result.value[0]
+  assert.equal(entry.extra, null)
+  assert.equal(entry.text, "ok")
+  assert.doesNotMatch(JSON.stringify(messages), /SECRET_UNION/)
+})
+
+test("callable extra field of a known part is replaced by null", () => {
+  const fn = () => "x"
+  fn.toJSON = () => "SECRET_UNION"
+  const messages = [
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "clean", extra: fn },
+        { type: "tool-result", id: "r1", name: "b", result: { type: "text", value: "clean", extra: fn } },
+      ],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(messages), /SECRET_UNION/)
+  assert.equal(messages[0].content[0].extra, null)
+  assert.equal(messages[0].content[0].text, "clean")
+  assert.equal(messages[0].content[1].result.extra, null)
+  assert.equal(messages[0].content[1].result.value, "clean")
+})
+
+test("callables inside a payload array are replaced by null and the array keeps its shape", () => {
+  const fn = () => "x"
+  fn.toJSON = () => "SECRET_UNION"
+  const messages = [{ role: "assistant", content: [{ type: "tool-call", id: "c1", name: "bash", input: { list: [fn] } }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(messages), /SECRET_UNION/)
+  const input = messages[0].content[0].input
+  assert.ok(Array.isArray(input.list))
+  assert.equal(input.list.length, 1)
+  assert.equal(input.list[0], null)
+})
+
+test("callables inside a nested payload array are replaced by null", () => {
+  const fn = () => "x"
+  fn.toJSON = () => "SECRET_UNION"
+  const messages = [{ role: "assistant", content: [{ type: "tool-call", id: "c1", name: "bash", input: { list: [[fn]] } }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(messages), /SECRET_UNION/)
+  assert.equal(messages[0].content[0].input.list[0][0], null)
+})
+
+/**
+ * An inherited `toJSON` cannot be deleted, so `stripToJSON` must shadow it with an
+ * own `undefined` property; otherwise `JSON.stringify` still calls the prototype hook.
+ */
+test("class request with an inherited toJSON is shadowed and does not leak", () => {
+  class Request {
+    constructor() {
+      this.system = []
+      this.messages = [{ role: "user", content: [{ type: "text", text: "clean" }] }]
+    }
+
+    toJSON() {
+      return "SECRET_UNION"
+    }
+  }
+  const request = new Request()
+  const { track } = makeTrack()
+
+  redactRequest(request, makePatterns(), makeSession(), track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(request.messages.length, 1)
+  assert.equal(request.messages[0].role, "user")
+  assert.equal(request.messages[0].content[0].text, "clean")
+  assert.equal(typeof request.toJSON, "undefined")
+})
+
+/**
+ * A frozen Array subclass cannot take the own `toJSON` shadow, so the copy path
+ * runs. The copy must be a plain array: `slice()` would keep the subclass
+ * (`Symbol.species`) and with it the inherited hook.
+ */
+test("frozen Array subclass used as system drops its inherited toJSON and keeps its elements", () => {
+  class Parts extends Array {
+    toJSON() {
+      return "SECRET_UNION"
+    }
+  }
+  const parts = new Parts()
+  parts.push({ type: "text", text: "clean" })
+  const request = { system: Object.freeze(parts), messages: [] }
+  const { track } = makeTrack()
+
+  redactRequest(request, makePatterns(), makeSession(), track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(Array.isArray(request.system), true)
+  assert.equal(request.system.length, 1)
+  assert.equal(request.system[0].type, "text")
+  assert.equal(request.system[0].text, "clean")
+})
+
+/** Same as the system case, for a frozen Array subclass used as `content`. */
+test("frozen Array subclass used as message content drops its inherited toJSON and keeps its elements", () => {
+  class Parts extends Array {
+    toJSON() {
+      return "SECRET_UNION"
+    }
+  }
+  const parts = new Parts()
+  parts.push({ type: "text", text: "clean" })
+  const request = { system: [], messages: [{ role: "user", content: Object.freeze(parts) }] }
+  const { track } = makeTrack()
+
+  redactRequest(request, makePatterns(), makeSession(), track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(Array.isArray(request.messages[0].content), true)
+  assert.equal(request.messages[0].content.length, 1)
+  assert.equal(request.messages[0].content[0].type, "text")
+  assert.equal(request.messages[0].content[0].text, "clean")
+})
+
+/** A message class with an inherited `toJSON` is shadowed like the request itself. */
+test("class message with an inherited toJSON is shadowed and keeps role and content", () => {
+  class Message {
+    constructor() {
+      this.role = "user"
+      this.content = [{ type: "text", text: "clean" }]
+    }
+
+    toJSON() {
+      return "SECRET_UNION"
+    }
+  }
+  const request = { system: [], messages: [new Message()] }
+  const { track } = makeTrack()
+
+  redactRequest(request, makePatterns(), makeSession(), track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(request.messages[0].role, "user")
+  assert.equal(request.messages[0].content[0].text, "clean")
+})
+
+test("a callable with its own toJSON is dropped from a content tool result", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  // A plain function vanishes from JSON, but one carrying its own `toJSON` is
+  // serialized through it and would re-expose the secret.
+  const fn = () => "x"
+  fn.toJSON = () => "SECRET_UNION"
+  const messages = [
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result", id: "r1", name: "list",
+          result: { type: "content", value: [fn] },
+        },
+      ],
+    },
+  ]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, track)
+
+  assert.doesNotMatch(JSON.stringify(messages), /SECRET_UNION/)
+  assert.equal(messages[0].content[0].result.value[0], null)
+  assert.equal(messages[0].content[0].id, "r1")
+  assert.equal(messages[0].content[0].name, "list")
+})
+
+test("a frozen Array subclass with a toJSON hook is copied by index, not iterated", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  class HostileArray extends Array {
+    toJSON() {
+      return "SECRET_UNION"
+    }
+
+    [Symbol.iterator]() {
+      throw new Error("iterator must not be called")
+    }
+  }
+  const content = HostileArray.from([{ type: "text", text: "clean" }])
+  content.toJSON = () => "SECRET_UNION" // own hook, so stripToJSON must run
+  // Frozen, so stripToJSON cannot delete the own hook in place and must copy.
+  Object.freeze(content)
+  const messages = [{ role: "user", content }]
+
+  // The copy must be index-based: spreading would call the throwing iterator,
+  // and `slice()` would return a HostileArray through Symbol.species.
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), session, track))
+
+  assert.doesNotMatch(JSON.stringify(messages), /SECRET_UNION/)
+  assert.equal(Array.isArray(messages[0].content), true)
+  assert.equal(messages[0].content.length, 1)
+  assert.equal(messages[0].content.constructor, Array)
+  assert.equal(messages[0].content[0].type, "text")
+  assert.equal(messages[0].content[0].text, "clean")
+})
+
+test("a throwing messages getter does not abort the hook and system is still masked", () => {
+  // A getter that throws on read must not escape the hook, and must not stop
+  // the masking of the other request fields (here: `system`).
+  const session = makeSession()
+  const { track } = makeTrack()
+  const request = { system: [{ type: "text", text: "SECRET_UNION" }] }
+  Object.defineProperty(request, "messages", {
+    get() {
+      throw new Error("messages boom")
+    },
+    enumerable: true,
+  })
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  // JSON.stringify(request) would hit the throwing getter, so check `system` alone.
+  assert.doesNotMatch(JSON.stringify(request.system), /SECRET_UNION/)
+  assert.match(request.system[0].text, PLACEHOLDER_RE)
+})
+
+test("a throwing system getter does not abort the hook and messages are still masked", () => {
+  // A getter that throws on read must not escape the hook, and must not stop
+  // the masking of the other request fields (here: `messages`).
+  const session = makeSession()
+  const { track } = makeTrack()
+  const messages = [{ role: "user", content: [{ type: "text", text: "SECRET_UNION" }] }]
+  const request = { messages }
+  Object.defineProperty(request, "system", {
+    get() {
+      throw new Error("system boom")
+    },
+    enumerable: true,
+  })
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  assert.doesNotMatch(JSON.stringify(request.messages), /SECRET_UNION/)
+  assert.match(request.messages[0].content[0].text, PLACEHOLDER_RE)
+})
+
+/**
+ * Message-level masking: `system` and `messages` in every shape they can arrive in,
+ * string `content` (AI SDK v5 plain messages), and extra fields on a message.
+ */
+test("system as a plain string is masked and stays a string", () => {
+  const request = { system: "You are helpful. Key: SECRET_UNION", messages: [] }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(typeof request.system, "string")
+  assert.ok(request.system.startsWith("You are helpful. Key: "))
+  assert.match(request.system, PLACEHOLDER_RE)
+})
+
+test("system as an object is masked and stays an object", () => {
+  const request = { system: { text: "SECRET_UNION" }, messages: [] }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(typeof request.system, "object")
+  assert.match(request.system.text, PLACEHOLDER_RE)
+})
+
+test("system as a nested array does not leak and stays an array", () => {
+  const request = { system: [["SECRET_UNION"]], messages: [] }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(Array.isArray(request.system), true)
+  assert.equal(request.system.length, 1)
+  assert.match(request.system[0][0], PLACEHOLDER_RE)
+})
+
+test("string message content is masked and stays a string", () => {
+  const request = { system: [], messages: [{ role: "user", content: "my key is SECRET_UNION" }] }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(request.messages[0].role, "user")
+  assert.equal(typeof request.messages[0].content, "string")
+  assert.ok(request.messages[0].content.startsWith("my key is "))
+  assert.match(request.messages[0].content, PLACEHOLDER_RE)
+})
+
+test("object message content is masked and keeps its shape", () => {
+  const request = { system: [], messages: [{ role: "user", content: { text: "SECRET_UNION" } }] }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(typeof request.messages[0].content, "object")
+  assert.match(request.messages[0].content.text, PLACEHOLDER_RE)
+})
+
+test("extra string field on a message is masked, clean content part survives", () => {
+  const request = {
+    system: [],
+    messages: [{ role: "u", content: [{ type: "text", text: "clean" }], meta: "SECRET_UNION" }],
+  }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.match(request.messages[0].meta, PLACEHOLDER_RE)
+  assert.equal(request.messages[0].content[0].text, "clean")
+})
+
+test("extra object field on a message is masked", () => {
+  const request = {
+    system: [],
+    messages: [{ role: "u", content: [{ type: "text", text: "clean" }], providerMetadata: { token: "SECRET_UNION" } }],
+  }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.match(request.messages[0].providerMetadata.token, PLACEHOLDER_RE)
+})
+
+test("error field on an assistant message is masked and keeps the role", () => {
+  const request = { system: [], messages: [{ role: "assistant", content: [], error: { message: "SECRET_UNION" } }] }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(request.messages[0].role, "assistant")
+  assert.match(request.messages[0].error.message, PLACEHOLDER_RE)
+})
+
+test("messages as a string or as a single object are masked as a whole", () => {
+  const asString = { system: [], messages: "SECRET_UNION" }
+  redactRequest(asString, makePatterns(), makeSession(), makeTrack().track)
+  assert.doesNotMatch(JSON.stringify(asString), /SECRET_UNION/)
+  assert.equal(typeof asString.messages, "string")
+  assert.match(asString.messages, PLACEHOLDER_RE)
+
+  const asObject = { system: [], messages: { role: "u", content: "SECRET_UNION" } }
+  redactRequest(asObject, makePatterns(), makeSession(), makeTrack().track)
+  assert.doesNotMatch(JSON.stringify(asObject), /SECRET_UNION/)
+  assert.equal(typeof asObject.messages, "object")
+  assert.match(asObject.messages.content, PLACEHOLDER_RE)
+})
+
+test("mixed messages array masks string entries and keeps non-object primitives as they are", () => {
+  const request = {
+    system: [],
+    messages: ["SECRET_UNION", { role: "u", content: "SECRET_UNION" }, null, 5],
+  }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), makeTrack().track))
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(request.messages.length, 4)
+  assert.equal(typeof request.messages[0], "string")
+  assert.match(request.messages[0], PLACEHOLDER_RE)
+  assert.match(request.messages[1].content, PLACEHOLDER_RE)
+  assert.equal(request.messages[2], null)
+  assert.equal(request.messages[3], 5)
+})
+
+test("regression: a clean structured request keeps the identity of messages, message and content", () => {
+  const content = [{ type: "text", text: "hello" }]
+  const message = { role: "u", content }
+  const messages = [message]
+  const request = { system: [], messages }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.equal(request.messages, messages)
+  assert.equal(request.messages[0], message)
+  assert.equal(request.messages[0].content, content)
+  assert.equal(request.messages[0].content[0].text, "hello")
+})
+
+test("regression: a clean string content is left as is and the message object is kept", () => {
+  const message = { role: "user", content: "hello" }
+  const request = { system: [], messages: [message] }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.equal(request.messages[0], message)
+  assert.equal(request.messages[0].content, "hello")
+})
+
+test("frozen message with an extra string field does not throw and is masked in a copy", () => {
+  // A frozen message must not crash the hook; the mask lands in a copy.
+  const message = Object.freeze({ role: "user", content: [], meta: "SECRET_UNION" })
+  const request = { system: [], messages: [message] }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), makeTrack().track))
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.match(request.messages[0].meta, PLACEHOLDER_RE)
+  assert.equal(request.messages[0].role, "user")
+  assert.equal(Array.isArray(request.messages[0].content), true)
+})
+
+test("frozen message with an extra object field masks the nested string", () => {
+  const message = Object.freeze({
+    role: "user",
+    content: [],
+    providerMetadata: Object.freeze({ token: "SECRET_UNION" }),
+  })
+  const request = { system: [], messages: [message] }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), makeTrack().track))
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.match(request.messages[0].providerMetadata.token, PLACEHOLDER_RE)
+  assert.equal(request.messages[0].role, "user")
+})
+
+test("frozen message copy keeps protocol fields and nested content", () => {
+  // The copy must carry id/role and the nested content array through unchanged.
+  const message = Object.freeze({
+    id: "msg_1",
+    role: "assistant",
+    content: Object.freeze([Object.freeze({ type: "text", text: "hello" })]),
+    meta: "SECRET_UNION",
+  })
+  const request = { system: [], messages: [message] }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), makeTrack().track))
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(request.messages[0].id, "msg_1")
+  assert.equal(request.messages[0].role, "assistant")
+  assert.equal(request.messages[0].content[0].text, "hello")
+  assert.match(request.messages[0].meta, PLACEHOLDER_RE)
+})
+
+test("frozen message with its own toJSON does not leak the secret through serialization", () => {
+  // stripToJSON must not move a custom toJSON into the copy; otherwise
+  // JSON.stringify would call it and emit the secret again.
+  const message = Object.freeze({
+    role: "user",
+    content: [{ type: "text", text: "clean" }],
+    toJSON() {
+      return "SECRET_UNION"
+    },
+  })
+  const request = { system: [], messages: [message] }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), makeTrack().track))
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(request.messages[0].role, "user")
+  assert.equal(request.messages[0].content[0].text, "clean")
+  assert.equal(typeof request.messages[0].toJSON, "undefined")
+})
+
+test("frozen content array with its own toJSON takes the copy path", () => {
+  // Object.freeze makes the own toJSON non-replaceable, so stripping must copy the array.
+  const content = Object.freeze(
+    Object.assign([{ type: "text", text: "clean" }], {
+      toJSON() {
+        return "SECRET_UNION"
+      },
+    }),
+  )
+  const request = { system: [], messages: [{ role: "user", content }] }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), makeTrack().track))
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(Array.isArray(request.messages[0].content), true)
+  assert.equal(request.messages[0].content.length, 1)
+  assert.equal(request.messages[0].content[0].type, "text")
+  assert.equal(request.messages[0].content[0].text, "clean")
+})
+
+test("frozen message without secrets keeps its identity", () => {
+  // Regression: the copy path must only engage when something is actually masked.
+  const message = Object.freeze({
+    role: "user",
+    content: Object.freeze([Object.freeze({ type: "text", text: "hello" })]),
+  })
+  const request = { system: [], messages: [message] }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.equal(request.messages[0], message)
+  assert.equal(request.messages[0].content[0].text, "hello")
+})
+
+test("a frozen part masks an extra field through a returned copy", () => {
+  // `text` itself needs no change, so the only write is into an extra field. The
+  // part is frozen, so `redactRemainingFields` must return a copy and `redactPart`
+  // must return that copy; if the original is returned instead, the secret in the
+  // extra field reaches the provider unmasked.
+  const part = Object.freeze({ type: "text", text: "clean", extra: "SECRET_UNION" })
+  const request = { system: [], messages: [{ role: "user", content: [part] }] }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), makeTrack().track))
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_UNION/)
+  assert.equal(request.messages[0].content[0].type, "text")
+  assert.equal(request.messages[0].content[0].text, "clean")
+  assert.match(request.messages[0].content[0].extra, PLACEHOLDER_RE)
+  assert.notStrictEqual(request.messages[0].content[0], part)
 })
 
 /** Minimal fixture carrying a secret for each V2 `ContentPart` type. */

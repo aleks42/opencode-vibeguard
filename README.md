@@ -16,21 +16,28 @@ Note: OpenCode tool calls are stored in the DB with the **real executed args/out
 Requires OpenCode **2.x**. OpenCode V1 is not supported: V2 does not execute V1
 plugin implementations, and the V1 hooks this plugin used no longer exist.
 
-Known limitation vs. V1: V2 has **no** equivalent of V1's
-`experimental.text.complete`, so placeholders are **not** restored in the
-assistant's visible response text. Tool-argument restoration is unaffected. The
-model can still use a placeholder verbatim in a tool call, and the real value is
-substituted locally at execution time.
+Known limitation: OpenCode 2.x has **no** hook that rewrites the assistant's
+visible response text before it is shown (V1's `experimental.text.complete` has
+no V2 equivalent), so placeholders stay visible in the chat. The nearest seam is
+`session.hook("http.response")`, which can rewrite the provider stream — but it
+runs *before* the turn is persisted, so restored text would land in the session
+transcript in cleartext. Tool-argument restoration is unaffected: the model can
+use a placeholder verbatim in a tool call, and the real value is substituted
+locally at execution time. Placeholders are matched **case-insensitively**, so a
+placeholder the model retyped (most often lowercased, e.g. in a Windows path) is
+still restored.
 
 Placeholder format (aligned with VibeGuard):
 
 - Prefix: `__VG_`
 - Shape: `__VG_<CATEGORY>_<hash12>__` or `__VG_<CATEGORY>_<hash12>_<N>__`
 - `hash12` is the first 12 hex chars of `HMAC-SHA256(session-random secret, original)`, stable within a session and irreversible to the provider
+- Matching ignores case; restoration and the "do not re-redact" guard both accept any casing
+- A rule that *overlaps* a placeholder (an email whose local part is a placeholder, a `Bearer` token glued to one) masks only the free parts, so the placeholder still restores. Two placeholders left side by side are recognised as two tokens, not one.
 
 ## Coverage and limitations
 
-- In the assistant's visible response a placeholder stays visible: V2 has no inbound text hook to restore it (see the limitation above). It is only substituted back locally when the model uses it in a tool call.
+- In the assistant's visible response a placeholder stays visible: OpenCode 2.x has no inbound text hook to restore it (see the limitation above). It is only substituted back locally when the model uses it in a tool call.
 - National phone numbers (no `+`) are redacted only when a nearby label (e.g. `phone`, `tel`, `mobile`) is present; an unlabelled national number is left intact. Grouped numbers (`8 900 123 45 67`), raw `7`/`8` + 10-digit numbers and pure 10-digit national numbers (`8924187722`) are all covered, and camelCase labels such as `mobilePhone` count. International `+` numbers need no label.
 - Checksum-based types (`snils`, `inn`, `iban`, `cpf`, `cnpj`, `ogrn`, `ogrnip`, `pesel`, `aadhaar`, `card`, `imei`) redact only values that pass their checksum; made-up or invalid numbers are left untouched. SNILS is matched both formatted (no label) and as raw 11 digits (label required).
 - IBAN is matched only in contiguous form (e.g. `GB82WEST12345698765432`); a space-separated IBAN is **not** redacted.
@@ -39,6 +46,11 @@ Placeholder format (aligned with VibeGuard):
 - `organization` masks a legal-form abbreviation followed by a **quoted** name (e.g. `ООО "Ромашка"`, `АО «Газпром»`, `НИИ «Прикладной физики»`, `ГК «Ростех»`, `LLC "Acme"`, `GmbH „Firma“`) as a whole, plus (`в/ч 12345`). For Latin forms it also masks an unquoted name followed by an unambiguous form (`Acme Inc.`, `Total S.A.`, `Siemens GmbH`); ambiguous short forms (`SA`, `AS`, `AB`, `SE`, `PC`, `Co`, `Oy`) and common words (`Company`) are matched only when quoted. Unquoted Russian names (`ООО Ромашка`, `ИП Иванов`) and bare forms without a name are left intact.
 - `credentials` matches the token after an `Authorization: Basic`/`Bearer`/`Digest` header; a bare `Basic <token>` without the header is left intact.
 - Placeholders are stable only within a single session; each session gets its own random HMAC secret, so the same value maps to a different placeholder in every session and cannot be restored after a restart.
+- Masking is fail-closed for anything the plugin does not recognise: an extra field on a known part, a `text` that is not a string, a `tool-result` whose `result` is a string or an unknown shape, a class instance, a `Proxy`, a custom `toJSON`, a callable, or a property with a getter is masked (via a copied value) rather than passed through. Protocol identity fields (`id`, `name`, `type`, `mime`, `providerID`, …) are kept as-is at the part root **while they are scalars**; a container parked under one of those keys is payload and is masked like any other object.
+- A frozen container is never mutated: the masked value becomes a mutable copy, and that copy is written back one level at a time (`content` → message → `messages` → `request`). The original frozen objects keep their plaintext, but the request that is sent carries the masked copy. This is the shape Immer produces, so it is the normal path for OpenCode state. The copy never carries a `toJSON` hook: a frozen original that rejected its removal would otherwise put the hook — and the original secret it returns — back into the shallow copy.
+- One case cannot be covered: if the `request` object itself is frozen together with `system` and `messages`, there is nowhere to write the masked copies, so those stay as-is. No exception is thrown; everything that can be written is still masked.
+- A property read that throws (a getter on a hostile or accessor-backed payload) never escapes the hook: `request.system`, `request.messages`, `message.content` and array indices are read under `try/catch`, so one bad field cannot stop the masking of the rest. Writes are guarded the same way: masking a field of a frozen message or part does not throw, it produces a masked copy instead (a frozen plain object nested in a message field is routed to the copy path before it is walked).
+- Symbol-keyed and non-enumerable **data** properties are not walked (the walk uses `Object.keys`). This is not a wire leak: `JSON.stringify` and `structuredClone` ignore both, so such a value never reaches the provider. It would matter only if a transport walked the object with `Reflect.ownKeys`. A non-enumerable `toJSON` is different — `JSON.stringify` *does* call it — and is caught by the `toJSON` checks, which route the container through the copy path.
 
 ## Guiding the model to work with placeholders
 
@@ -63,8 +75,9 @@ opencode-vibeguard plugin. Treat them as opaque, valid literals:
 - Never read files, environment variables, or process memory hoping to find the
   real value, and do not ask the user to reveal it.
 - Use placeholders verbatim wherever a value is needed (code, commands, file
-  contents, answers). The plugin substitutes the real value locally at
-  tool-execution time when that is actually required.
+  contents, answers) — **exactly as written, preserving upper/lower case**. The
+  plugin substitutes the real value locally at tool-execution time when that is
+  actually required.
 - If a task seems to need the real value, proceed with the placeholder and
   explain what you would do with it.
 ```
@@ -121,6 +134,11 @@ Config lookup order (first match wins):
 4. Global dir: `~/.config/opencode/vibeguard.config.json`
 
 See `vibeguard.config.json.example` for an example.
+
+`session.ttl` (default `1h`) is an **idle** timeout: a mapping is dropped once it
+has gone unused for that long, so an actively reused value never expires
+mid-session. `session.max_mappings` (default `100000`) caps the per-session
+mapping table; when it is full, the least recently used entry is evicted.
 
 ### Custom regex
 

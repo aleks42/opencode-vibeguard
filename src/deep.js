@@ -17,6 +17,27 @@ function indexPath(base, index) {
 }
 
 /**
+ * Copy an array without consulting `Symbol.iterator` or `Symbol.species`.
+ *
+ * `[...node]` calls a user-supplied iterator (which may throw and fail the whole
+ * tool call), and `node.slice()` mints the result through `Symbol.species`, so an
+ * `Array` subclass would come back with the same prototype. A plain index loop
+ * does neither.
+ */
+function copyArray(node) {
+  const length = Number(node.length) || 0
+  const out = new Array(length)
+  for (let i = 0; i < length; i++) {
+    try {
+      out[i] = node[i]
+    } catch {
+      // An index trap that throws: leave a hole rather than abort.
+    }
+  }
+  return out
+}
+
+/**
  * Deep-walk a tool-args object and restore placeholders to original values in
  * every string.
  * - Only walks Array / PlainObject
@@ -44,8 +65,27 @@ export function restoreDeep(value, session, onRestore, pathPrefix = "") {
     if (seen.has(node)) return copies.get(node) ?? node
     seen.add(node)
 
+    // A revoked Proxy throws on `Array.isArray` (and on most introspection), so
+    // every probe is guarded: a hostile argument must not fail the whole tool call.
+    let isArray = false
+    try {
+      isArray = Array.isArray(node)
+    } catch {
+      copies.set(node, node)
+      return node
+    }
+
     let out = node
-    const copy = () => (out = Array.isArray(node) ? node.slice() : { ...node })
+    // Spread for arrays/plain objects; `Object.create(proto)` for anything else
+    // so a frozen class instance keeps its prototype (and therefore its methods)
+    // when it has to be copied. `slice` is avoided: it honours `Symbol.species`.
+    const copy = () => {
+      if (isArray) return (out = copyArray(node))
+      const proto = Object.getPrototypeOf(node)
+      if (proto === Object.prototype || proto === null) return (out = { ...node })
+      const created = Object.create(proto)
+      return (out = Object.assign(created, node))
+    }
     const set = (key, value) => {
       if (out !== node) {
         out[key] = value
@@ -63,7 +103,7 @@ export function restoreDeep(value, session, onRestore, pathPrefix = "") {
       if (next !== child) set(key, next)
     }
 
-    if (Array.isArray(node)) {
+    if (isArray) {
       for (let i = 0; i < node.length; i++) {
         const v = node[i]
         const path = indexPath(nodePath, i)
@@ -73,13 +113,26 @@ export function restoreDeep(value, session, onRestore, pathPrefix = "") {
       return out
     }
 
-    if (!isPlainObject(node)) {
+    // A tool may hand a class instance to `execute.before`; its own enumerable
+    // fields can hold a placeholder, and skipping the walk would run the tool on
+    // the placeholder instead of the real value. `Object.keys` on a Date/Map/Set
+    // is empty, so nothing else changes shape.
+    let keys
+    try {
+      keys = Object.keys(node)
+    } catch {
       copies.set(node, node)
       return node
     }
 
-    for (const key of Object.keys(node)) {
-      const v = node[key]
+    for (const key of keys) {
+      let v
+      try {
+        v = node[key]
+      } catch {
+        // A getter that throws is not ours to evaluate; leave it untouched.
+        continue
+      }
       const path = childPath(nodePath, key)
       if (typeof v === "string" || (v && typeof v === "object")) visit(key, v, path)
     }

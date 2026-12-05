@@ -1,6 +1,9 @@
 import { redactText } from "./engine.js"
 import { redactDeep, restoreDeep } from "./deep.js"
 import { restoreText } from "./restore.js"
+import { types } from "node:util"
+
+const isProxy = types.isProxy
 
 /**
  * OpenCode V2 request shapes (see `@opencode/ai` `schema/messages`):
@@ -35,67 +38,403 @@ function collect(onMatch, field) {
   return (match) => onMatch({ ...match, field })
 }
 
-/** Redact a possibly-string, possibly-object value in place (returns the replacement for strings). */
+/**
+ * Collector for the fail-closed walk, which reports the field path per match
+ * (via `at`) rather than per call site.
+ */
+function collectUnknown(onMatch) {
+  if (typeof onMatch !== "function") return undefined
+  return (source, base) => (match) => onMatch({ ...match, field: base?.at })
+}
+
+/** True for a value `redactDeep` can walk in place: a plain object or an array. */
+function isPlainContainer(value) {
+  if (Array.isArray(value)) return true
+  if (!value || typeof value !== "object") return false
+  let proto
+  try {
+    proto = Object.getPrototypeOf(value)
+  } catch {
+    // A Proxy can throw here. Treat it as non-plain so the copy path, which
+    // guards every property read, handles it.
+    return false
+  }
+  return proto === Object.prototype || proto === null
+}
+
+/**
+ * True when any own property of a container is an accessor.
+ *
+ * A getter may return a fresh object on every read. That breaks the in-place
+ * walk twice over: `containsNonPlain` would inspect one value and `redactDeep`
+ * would read a different one, and whatever `redactDeep` masked into the getter's
+ * return value is discarded. So an accessor always forces the copy path, which
+ * reads each property once and stores the masked result.
+ */
+function hasAccessorProperty(value) {
+  let descriptors
+  try {
+    descriptors = Object.getOwnPropertyDescriptors(value)
+  } catch {
+    // Uninspectable (e.g. a Proxy throwing in `getOwnPropertyDescriptors`).
+    return true
+  }
+  for (const descriptor of Object.values(descriptors)) {
+    if (descriptor.get || descriptor.set) return true
+  }
+  return false
+}
+
+/**
+ * True when serializing `value` would call a custom `toJSON` (own or inherited).
+ *
+ * A masked copy can drop the function, but an in-place walk cannot: `JSON.stringify`
+ * would then call the original `toJSON` and put the unmasked value on the wire.
+ * So anything with one is routed to the copy path, which never carries callables.
+ */
+function hasToJSON(value) {
+  try {
+    return typeof value.toJSON === "function"
+  } catch {
+    return true
+  }
+}
+
+/**
+ * Copy an array without consulting `Symbol.iterator` or `Symbol.species`.
+ *
+ * `[...node]` calls a user-supplied iterator (which may throw, failing the whole
+ * tool call) and `node.slice()` mints the result through `Symbol.species`, so an
+ * `Array` subclass would come back with the same prototype — and the same
+ * `toJSON` hook that has to be dropped. A plain index loop does neither.
+ */
+function copyArray(node) {
+  const length = Number(node.length) || 0
+  const out = new Array(length)
+  for (let i = 0; i < length; i++) {
+    try {
+      out[i] = node[i]
+    } catch {
+      // An index trap that throws: leave a hole rather than abort.
+    }
+  }
+  return out
+}
+
+/**
+ * True when `value` is a function.
+ *
+ * Spelled out as a helper because a plain function is invisible to JSON while a
+ * function carrying its own `toJSON` is serialized through it. Every branch that
+ * accepts "a string or an object" must reject callables explicitly instead of
+ * letting them fall through to a walk that only visits data properties.
+ */
+function isCallable(value) {
+  return typeof value === "function"
+}
+
+/**
+ * Remove a `toJSON` hook from a structural container that is walked in place
+ * (the request, a message, or an array of parts).
+ *
+ * These containers are not payload: the walk descends into their fields, so a
+ * `toJSON` on one is a serialization hook that would emit the original secret
+ * and bypass every mask applied below. Deleting the **own** property is enough
+ * for anything built as plain data and keeps the container's identity, which
+ * matters because the caller keeps using the same object.
+ *
+ * Returns the container callers should keep using. When only an inherited hook
+ * is present it cannot be deleted without changing the prototype, so the caller
+ * gets a shallow copy to write back where it can; the copy carries no hook.
+ */
+function stripToJSON(container) {
+  if (!container || typeof container !== "object") return container
+  if (!hasToJSON(container)) return container
+  try {
+    delete container.toJSON
+    if (!hasToJSON(container)) return container
+  } catch {
+    // Frozen or non-configurable: fall through.
+  }
+  // An inherited hook cannot be deleted, but an own property shadows it. A
+  // `toJSON` that is not a function is never called by `JSON.stringify`.
+  try {
+    container.toJSON = undefined
+    if (!hasToJSON(container)) return container
+  } catch {
+    // Frozen or non-extensible: fall through to the copy.
+  }
+  try {
+    // A plain index copy: `[...container]` would call a user-supplied iterator,
+    // and `slice()` honours `Symbol.species`, which keeps an Array subclass and
+    // its inherited `toJSON` hook. Neither is acceptable here.
+    const copy = Array.isArray(container) ? copyArray(container) : { ...container }
+    // The copy exists precisely because the hook could not be removed in place.
+    // A spread/copyArray carries own enumerable fields, so an own `toJSON` that
+    // a frozen original rejected would ride along into the copy and be called at
+    // serialization time. Drop it here as well; the copy is mutable, so this
+    // always succeeds.
+    try {
+      delete copy.toJSON
+    } catch {
+      // A non-configurable own property on this copy: shadow it instead.
+    }
+    if (hasToJSON(copy)) copy.toJSON = undefined
+    return copy
+  } catch {
+    return container
+  }
+}
+
+/**
+ * True when a container holds a non-plain object (or a getter, or a Proxy)
+ * somewhere in its tree.
+ *
+ * `redactDeep` can only rewrite values **in place**, so it cannot replace a
+ * class instance found inside an otherwise plain array (it would have to swap
+ * the element), and it cannot mask a getter whose value is regenerated on every
+ * read. Any such container must instead go through the copy-producing
+ * `maskUnknownValue`, which returns fresh values for exactly that reason.
+ */
+function containsNonPlain(value, seen = new Set(), depth = 0) {
+  if (!value || typeof value !== "object") return false
+  // A Proxy can report a plain prototype and plain data descriptors while its
+  // `get` trap returns a fresh secret on every read; nothing written "into" it
+  // survives. `isProxy` is the only reliable detector (Node's `util.types`).
+  if (isProxy(value)) return true
+  if (!isPlainContainer(value)) return true
+  if (depth > MAX_DEPTH) return true
+  // A frozen container cannot be written in place, so `redactDeep` would throw
+  // mid-walk and the hook would fail with part of the payload already exposed.
+  // Route it to the copy path, which returns a fresh masked value. `isFrozen`
+  // runs `[[IsExtensible]]` and `[[GetOwnProperty]]`, which a hostile object can
+  // make throw, so the probe is guarded.
+  try {
+    if (Object.isFrozen(value)) return true
+  } catch {
+    return true
+  }
+  if (seen.has(value)) return false
+  seen.add(value)
+  if (hasAccessorProperty(value)) return true
+  if (hasToJSON(value)) return true
+  let entries
+  try {
+    entries = Array.isArray(value) ? value : Object.values(value)
+  } catch {
+    // Uninspectable (e.g. a throwing getter): treat it as needing the copy path.
+    return true
+  }
+  for (const item of entries) {
+    // A function-valued property is not data: `redactDeep` skips it, so a
+    // `toJSON` would go on returning the original secret during serialization.
+    // The copy path drops functions instead.
+    if (typeof item === "function") return true
+    if (containsNonPlain(item, seen, depth + 1)) return true
+  }
+  return false
+}
+
+/** Redact a possibly-string, possibly-object value (returns the replacement). */
 function redactValue(value, patterns, session, onMatch, pathPrefix) {
   if (typeof value === "string") {
     if (!value) return value
     return redactText(value, patterns, session, collect(onMatch, pathPrefix)).text
   }
-  if (value && typeof value === "object") redactDeep(value, patterns, session, onMatch, pathPrefix)
+  if (isCallable(value)) {
+    // A plain function disappears from JSON, but one carrying its own `toJSON`
+    // is serialized through it and would re-expose the original secret. Payload
+    // never carries callables, so drop it instead of guessing.
+    return null
+  }
+  if (!value || typeof value !== "object") return value
+  if (containsNonPlain(value)) {
+    // `redactDeep` walks plain objects and arrays in place: mutating a custom
+    // class could break the known parts that rely on it, and it cannot replace
+    // an element it does not own. Anything non-plain (at any depth) is still
+    // payload of a known part, so it must fail closed — return a masked copy
+    // instead of passing the original through.
+    return maskUnknownValue(value, patterns, session, collectUnknown(onMatch), pathPrefix, new Map(), 0, false)
+  }
+  redactDeep(value, patterns, session, onMatch, pathPrefix)
   return value
 }
 
-/** `system[i].text`, fail-closed for an unrecognized system part type. */
+/**
+ * Assign `value` into `container[index]`, or return a copy when the container is
+ * frozen. Returns the container callers should keep using.
+ */
+function assignIndex(container, index, value) {
+  if (!container || container[index] === value) return container
+  try {
+    container[index] = value
+    return container
+  } catch {
+    // Same reasoning as `stripToJSON`: an index copy keeps the result a plain
+    // array, while `slice()` would mint an Array subclass through
+    // `Symbol.species` and keep any inherited hook.
+    const copy = Array.isArray(container) ? copyArray(container) : { ...container }
+    copy[index] = value
+    return copy
+  }
+}
+
+/**
+ * Assign `value` into `object[key]`, or return a copy when the object is frozen.
+ * Returns the object callers should keep using.
+ */
+function assignField(object, key, value) {
+  if (!object || typeof object !== "object" || object[key] === value) return object
+  try {
+    object[key] = value
+    return object
+  } catch {
+    try {
+      return { ...object, [key]: value }
+    } catch {
+      return object
+    }
+  }
+}
+
+/**
+ * Mask one entry that may be a bare string or a part.
+ *
+ * Returns the entry to use: the original when it could be masked in place, a
+ * fresh masked copy when it could not (a frozen or hostile object).
+ */
+function redactEntry(entry, patterns, session, track, at) {
+  if (typeof entry === "string") {
+    return entry ? redactText(entry, patterns, session, track("unknown", { at })).text : entry
+  }
+  if (isCallable(entry)) return null
+  if (!entry || typeof entry !== "object") return entry
+  try {
+    return redactPart(entry, patterns, session, track, at)
+  } catch {
+    // A frozen part (Immer freezes the whole state) rejects the in-place writes,
+    // so fall back to a masked copy. This is why a deeply frozen part no longer
+    // leaks: the copy path never writes into the original.
+    return redactUnknownPart(entry, patterns, session, track, at)
+  }
+}
+
+/**
+ * `system` as a whole, fail-closed for a shape that is not an array.
+ *
+ * V2 types `system` as a part array, but a request reaching the hook is not
+ * guaranteed to be well typed: an older shape or a future one may carry a bare
+ * string or an object. Passing either through untouched would send it verbatim,
+ * so a non-array `system` is masked the same way an unknown part is.
+ *
+ * Returns the value callers should use.
+ */
+function redactSystemValue(system, patterns, session, track) {
+  if (system === undefined || system === null) return system
+  if (Array.isArray(system)) return redactSystem(system, patterns, session, track)
+  if (typeof system === "string") {
+    return system ? redactText(system, patterns, session, track("system", { at: "system" })).text : system
+  }
+  if (typeof system !== "object") return system
+  return maskUnknownValue(system, patterns, session, collectUnknown(track), "system", new Map(), 0, false)
+}
+
+/**
+ * `system[i].text`, fail-closed for an unrecognized system part.
+ *
+ * Returns the array that callers should use. A frozen array is replaced by a
+ * mutable copy on the first write that needs one; entries that are frozen parts
+ * are replaced by masked copies, so nothing is lost.
+ */
 function redactSystem(system, patterns, session, track) {
-  if (!Array.isArray(system)) return
+  if (!Array.isArray(system)) return system
+  let list = system
   for (let i = 0; i < system.length; i++) {
+    const at = `system[${i}]`
     let part
     try {
       part = system[i]
     } catch {
       continue
     }
-    if (!part || typeof part !== "object") continue
-    const at = `system[${i}]`
-    try {
-      if (part.type === "text") {
-        if (typeof part.text === "string" && part.text) {
-          part.text = redactText(part.text, patterns, session, track("system", { at })).text
+    const masked = redactEntry(part, patterns, session, track, at)
+    list = assignIndex(list, i, masked)
+  }
+  return list
+}
+
+/**
+ * `tool-result.result`: the payload lives in `value` for the known `json`/`text`/
+ * `error` shapes, and in a list of `{ text, uri, name }` entries for `content`.
+ *
+ * Anything else is either malformed or a result shape this plugin does not know,
+ * and must fail closed: the whole `result` is replaced with a masked copy so a
+ * string in `value`, an unexpected extra field, or a shape without `value` at
+ * all cannot pass through in cleartext.
+ */
+function redactToolResult(result, patterns, session, onMatch, pathPrefix) {
+  if (typeof result === "string") {
+    return result ? redactText(result, patterns, session, collect(onMatch, pathPrefix)).text : result
+  }
+  if (isCallable(result)) return null
+  if (!result || typeof result !== "object") return result
+  // `toJSON` bypasses the walk at serialization time.
+  if (hasToJSON(result)) {
+    return maskUnknownValue(result, patterns, session, collectUnknown(onMatch), pathPrefix, new Map(), 0, false)
+  }
+  const value = result.value
+
+  if (result.type === "content" && Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const entry = value[i]
+      if (isCallable(entry)) {
+        value[i] = null
+        continue
+      }
+      if (!entry || typeof entry !== "object") {
+        // A bare string entry is malformed but still carries text.
+        if (typeof entry === "string" && entry) {
+          value[i] = redactText(entry, patterns, session, collect(onMatch, `${pathPrefix}[${i}]`)).text
         }
         continue
       }
-      // Unknown system part type: fail closed (replace with a masked copy).
-      system[i] = redactUnknownPart(part, patterns, session, track, at)
-    } catch {
-      // A frozen/accessor-only known part, or a malformed one: fall back to the
-      // fail-closed copy so the secret is still masked, and never abort the
-      // remaining system parts.
-      try {
-        system[i] = redactUnknownPart(part, patterns, session, track, at)
-      } catch {
-        // nothing more we can safely do here
+      // Mask every string field, not a fixed whitelist: an unexpected key is
+      // still data from the tool and may hold the real value.
+      for (const key of Object.keys(entry)) {
+        const item = entry[key]
+        if (typeof item === "string" && item) {
+          entry[key] = redactText(item, patterns, session, collect(onMatch, `${pathPrefix}[${i}].${key}`)).text
+        } else if (isCallable(item)) {
+          entry[key] = null
+        } else if (item && typeof item === "object") {
+          entry[key] = redactValue(item, patterns, session, onMatch, `${pathPrefix}[${i}].${key}`)
+        }
       }
     }
+    return result
   }
-}
 
-/** `tool-result.result.value` for `json`/`text`/`error`, and each `text`/`uri`/`name` for `content`. */
-function redactToolResult(result, patterns, session, onMatch, pathPrefix) {
-  if (!result || typeof result !== "object") return
-  const value = result.value
-  if (result.type === "content") {
-    if (!Array.isArray(value)) return
-    for (let i = 0; i < value.length; i++) {
-      const entry = value[i]
-      if (!entry || typeof entry !== "object") continue
-      for (const key of ["text", "uri", "name"]) {
-        if (typeof entry[key] !== "string" || !entry[key]) continue
-        entry[key] = redactText(entry[key], patterns, session, collect(onMatch, `${pathPrefix}[${i}].${key}`)).text
+  if (result.type === "json" || result.type === "text" || result.type === "error") {
+    result.value = redactValue(value, patterns, session, onMatch, pathPrefix)
+    // A known shape may still carry text outside `value` (e.g. a `text` result
+    // that uses a `text` field, or an extra key). Mask every remaining string
+    // field except the discriminator.
+    for (const key of Object.keys(result)) {
+      if (key === "type" || key === "value") continue
+      const item = result[key]
+      if (typeof item === "string" && item) {
+        result[key] = redactText(item, patterns, session, collect(onMatch, `${pathPrefix}.${key}`)).text
+      } else if (isCallable(item)) {
+        result[key] = null
+      } else if (item && typeof item === "object") {
+        result[key] = redactValue(item, patterns, session, onMatch, `${pathPrefix}.${key}`)
       }
     }
-    return
+    return result
   }
-  result.value = redactValue(value, patterns, session, onMatch, pathPrefix)
+
+  // Unknown or malformed shape: mask the whole thing rather than guess.
+  return maskUnknownValue(result, patterns, session, collectUnknown(onMatch), pathPrefix, new Map(), 0, false)
 }
 
 /**
@@ -148,8 +487,11 @@ function maskUnknownValue(value, patterns, session, track, path, cache, depth, r
     const matched = []
     const masked = redactText(value, patterns, session, (m) => matched.push(m)).text
     if (masked !== value) {
+      // `track` is a factory; a caller may pass one that returns nothing (the
+      // no-op used by tests), so the collector is invoked only when it exists —
+      // every other call site already guards its callback the same way.
       const collector = track("unknown", { at: path })
-      for (const m of matched) collector(m)
+      if (typeof collector === "function") for (const m of matched) collector(m)
     }
     return masked
   }
@@ -164,7 +506,21 @@ function maskUnknownValue(value, patterns, session, track, path, cache, depth, r
     const out = new Array(value.length)
     cache.set(value, out)
     for (let i = 0; i < value.length; i++) {
-      out[i] = maskUnknownValue(value[i], patterns, session, track, `${path}[${i}]`, cache, depth + 1, false)
+      let item
+      try {
+        item = value[i]
+      } catch {
+        out[i] = REDACTED_MARKER
+        continue
+      }
+      // Drop callables the same way the object branch does: a plain function
+      // disappears from JSON, but one carrying its own `toJSON` is serialized
+      // through that hook and would put the original secret back on the wire.
+      if (typeof item === "function") {
+        out[i] = null
+        continue
+      }
+      out[i] = maskUnknownValue(item, patterns, session, track, `${path}[${i}]`, cache, depth + 1, false)
     }
     return out
   }
@@ -208,38 +564,110 @@ function redactUnknownPart(part, patterns, session, track, at) {
   return maskUnknownValue(part, patterns, session, track, at, new Map(), 0, true)
 }
 
+/**
+ * Mask every field of a known part other than the ones its branch already
+ * handled.
+ *
+ * A known part type is not a promise that its shape is closed: a tool or a
+ * future V2 revision can add a string field to `text`, `tool-call` or
+ * `compaction`, and leaving it untouched would export it in cleartext.
+ *
+ * `IDENTIFIER_KEYS` are protocol identity, but only while the value really is a
+ * scalar: a container parked under `id`/`name`/`mime` is payload, not identity,
+ * and is masked like any other object. That mirrors the rule `maskUnknownValue`
+ * already applies to unknown parts.
+ *
+ * Masks in place when possible. A frozen part rejects the write, so the masked
+ * fields are collected into a copy and returned; the caller writes it back one
+ * level up. Never throws, so a frozen part keeps the rest of the request masked.
+ */
+function redactRemainingFields(part, handled, patterns, session, track, at) {
+  let out = part
+  const write = (key, value) => {
+    out = assignField(out, key, value)
+  }
+  for (const key of Object.keys(part)) {
+    if (handled.has(key)) continue
+    if (key === "toJSON") continue
+    const item = part[key]
+    if (isCallable(item)) {
+      // A callable is not data: a plain function vanishes from JSON, but one with
+      // its own `toJSON` is serialized through it. Drop it rather than let it fall
+      // through a walk that only visits data properties.
+      write(key, null)
+      continue
+    }
+    if (IDENTIFIER_KEYS.has(key) && (item === null || typeof item !== "object")) continue
+    if (typeof item === "string") {
+      if (!item) continue
+      const masked = redactText(item, patterns, session, track("unknown", { at: `${at}.${key}` })).text
+      if (masked !== item) write(key, masked)
+    } else if (item && typeof item === "object") {
+      const masked = redactValue(item, patterns, session, track, `${at}.${key}`)
+      if (masked !== item) write(key, masked)
+    }
+  }
+  return out
+}
+
+/**
+ * Mask a "main text" field that may be a string, or (in a malformed or future
+ * payload) a container. A non-string value is still content, so it must be
+ * walked instead of skipped.
+ */
+function redactTextField(part, key, type, patterns, session, track, at) {
+  const value = part[key]
+  if (typeof value === "string") {
+    if (!value) return
+    const masked = redactText(value, patterns, session, track(type, { at })).text
+    // Assign only on a real change: a no-op write would throw on a frozen part
+    // and force a needless copy.
+    if (masked !== value) part[key] = masked
+    return
+  }
+  if (isCallable(value)) {
+    part[key] = null
+    return
+  }
+  if (value && typeof value === "object") {
+    const masked = redactValue(value, patterns, session, track, `${at}.${key}`)
+    if (masked !== value) part[key] = masked
+  }
+}
+
 /** Redact one `ContentPart` in place. Returns the (possibly replaced) part. */
 function redactPart(part, patterns, session, track, at) {
   if (!part || typeof part !== "object") return part
 
+  // A custom `toJSON` would re-emit whatever it likes (including the original
+  // secret) when the request is serialized, so such a part is rebuilt as a
+  // masked copy, which never carries callables.
+  if (hasToJSON(part)) return redactUnknownPart(part, patterns, session, track, at)
+
   switch (part.type) {
     case "text":
     case "reasoning":
-      if (typeof part.text === "string" && part.text) {
-        part.text = redactText(part.text, patterns, session, track(part.type, { at })).text
-      }
-      return part
+      redactTextField(part, "text", part.type, patterns, session, track, at)
+      return redactRemainingFields(part, HANDLED_BY_TEXT_BRANCH, patterns, session, track, at)
 
     // Provider context checkpoint: replayed into later requests, so it can carry
     // values that were plaintext when the summary was produced.
     case "compaction":
-      if (typeof part.text === "string" && part.text) {
-        part.text = redactText(part.text, patterns, session, track("compaction", { at })).text
-      }
-      return part
+      redactTextField(part, "text", "compaction", patterns, session, track, at)
+      return redactRemainingFields(part, HANDLED_BY_TEXT_BRANCH, patterns, session, track, at)
 
     // Tool call args as the model asked them. The real values were restored
     // locally before execution, so they must be masked again on every request.
     case "tool-call": {
       const base = { at, tool: part.name }
       part.input = redactValue(part.input, patterns, session, track("tool-call", base), `${at}.input`)
-      return part
+      return redactRemainingFields(part, HANDLED_BY_TOOL_CALL, patterns, session, track, at)
     }
 
     case "tool-result": {
       const base = { at, tool: part.name }
-      redactToolResult(part.result, patterns, session, track("tool-result", base), `${at}.result.value`)
-      return part
+      part.result = redactToolResult(part.result, patterns, session, track("tool-result", base), `${at}.result.value`)
+      return redactRemainingFields(part, HANDLED_BY_TOOL_RESULT, patterns, session, track, at)
     }
 
     // `media` (binary/URL asset) and `effort` (enum) hold no free-form text and
@@ -253,47 +681,181 @@ function redactPart(part, patterns, session, track, at) {
 }
 
 /**
+ * Mask a message's `content` field, whatever its shape.
+ *
+ * In the AI SDK v5 model-message union `content` is a **string** for a plain
+ * system/user/assistant message and an array of parts for the rich form (a
+ * system prompt itself arrives as `{ role: "system", content: "<text>" }`). Only
+ * handling the array form would send every plain message verbatim, so each shape
+ * is masked. Returns the content callers should use.
+ */
+function redactMessageContent(content, patterns, session, track, at) {
+  if (typeof content === "string") {
+    if (!content) return content
+    return redactText(content, patterns, session, track("message", { at: `${at}.content` })).text
+  }
+  if (isCallable(content)) return null
+  if (!content || typeof content !== "object") return content
+  if (Array.isArray(content)) {
+    let list = stripToJSON(content)
+    for (let j = 0; j < list.length; j++) {
+      let entry
+      try {
+        entry = list[j]
+      } catch {
+        continue
+      }
+      list = assignIndex(list, j, redactEntry(entry, patterns, session, track, `${at}.content[${j}]`))
+    }
+    return list
+  }
+  // An object form that is not a part array: still payload.
+  return redactValue(content, patterns, session, track("message", { at: `${at}.content` }), `${at}.content`)
+}
+
+/**
+ * Mask the remaining fields of a message (everything but `content`).
+ *
+ * A message is the same kind of value as a part: `providerMetadata`, `error` and
+ * any field added by a newer V2 revision can carry text. Scalar protocol
+ * identity (`role`, `id`, ...) is kept, exactly as at the part root.
+ *
+ * Returns the message callers should keep using. A frozen message (Immer freezes
+ * the whole state) rejects every write, so the masked fields are collected into a
+ * copy instead of throwing out of the hook.
+ */
+function redactMessageFields(message, patterns, session, track, at) {
+  let out = message
+  const write = (key, value) => {
+    out = assignField(out, key, value)
+  }
+  for (const key of Object.keys(message)) {
+    if (key === "content" || key === "toJSON") continue
+    const item = message[key]
+    if (isCallable(item)) {
+      write(key, null)
+      continue
+    }
+    if (IDENTIFIER_KEYS.has(key) && (item === null || typeof item !== "object")) continue
+    if (typeof item === "string") {
+      if (!item) continue
+      const masked = redactText(item, patterns, session, track("message", { at: `${at}.${key}` })).text
+      if (masked !== item) write(key, masked)
+    } else if (item && typeof item === "object") {
+      const masked = redactValue(item, patterns, session, track, `${at}.${key}`)
+      if (masked !== item) write(key, masked)
+    }
+  }
+  return out
+}
+
+/** Fields a `text`/`reasoning`/`compaction` branch has already masked itself. */
+const HANDLED_BY_TEXT_BRANCH = new Set(["text"])
+/** Fields a `tool-call` branch has already masked itself. */
+const HANDLED_BY_TOOL_CALL = new Set(["input"])
+/** Fields a `tool-result` branch has already masked itself. */
+const HANDLED_BY_TOOL_RESULT = new Set(["result"])
+
+/**
  * Redact every text-bearing field of a V2 session request in place.
  * @param {{ system?: unknown, messages?: unknown }} request
  */
 export function redactRequest(request, patterns, session, track) {
   if (!request || typeof request !== "object") return
-  redactSystem(request.system, patterns, session, track)
+  if (hasToJSON(request)) {
+    // The request itself is serialized wholesale: a hook here emits whatever it
+    // likes, bypassing both `system` and `messages`. It cannot be replaced (the
+    // caller keeps the object), so the hook is removed in place.
+    stripToJSON(request)
+  }
+  // Reading a property can throw (a getter on a hostile/accessor-backed payload).
+  // Guard each read so one bad field cannot abort the masking of the rest.
+  let system
+  try {
+    system = request.system
+  } catch {
+    system = undefined
+  }
+  const nextSystem = redactSystemValue(stripToJSON(system), patterns, session, track)
+  if (nextSystem !== system) {
+    try {
+      request.system = nextSystem
+    } catch {
+      // Frozen request: the masked copy is lost, but nothing here can throw.
+    }
+  }
 
-  const messages = request.messages
+  let rawMessages
+  try {
+    rawMessages = request.messages
+  } catch {
+    rawMessages = undefined
+  }
+  let messages = stripToJSON(rawMessages)
+  if (typeof messages === "string") {
+    // Not a valid V2 shape, but still text on the wire.
+    if (messages) {
+      const masked = redactText(messages, patterns, session, track("message", { at: "messages" })).text
+      try {
+        request.messages = masked
+      } catch {
+        // Frozen request: nothing writable.
+      }
+    }
+    return
+  }
+  if (messages && typeof messages === "object" && !Array.isArray(messages)) {
+    const masked = maskUnknownValue(messages, patterns, session, collectUnknown(track), "messages", new Map(), 0, false)
+    try {
+      request.messages = masked
+    } catch {
+      // Frozen request: nothing writable.
+    }
+    return
+  }
   if (!Array.isArray(messages)) return
 
   for (let i = 0; i < messages.length; i++) {
-    let content
+    let message
     try {
-      content = messages[i]?.content
+      message = messages[i]
     } catch {
       continue
     }
-    if (!Array.isArray(content)) continue
+    if (typeof message === "string") {
+      // A bare string entry is malformed but still carries text.
+      messages = assignIndex(messages, i, redactEntry(message, patterns, session, track, `messages[${i}]`))
+      continue
+    }
+    if (!message || typeof message !== "object") continue
     const at = `messages[${i}]`
-    for (let j = 0; j < content.length; j++) {
-      const entry = content[j]
-      const path = `${at}.content[${j}]`
-      try {
-        // A bare string entry is not a valid V2 ContentPart, but mask it rather
-        // than pass text through unmasked.
-        if (typeof entry === "string") {
-          content[j] = redactText(entry, patterns, session, track("unknown", { at: path })).text
-          continue
-        }
-        const replaced = redactPart(entry, patterns, session, track, path)
-        if (replaced !== entry) content[j] = replaced
-      } catch {
-        // A frozen or malformed known part: fall back to the fail-closed copy so
-        // the secret is still masked. If even that throws, leave the part as-is
-        // rather than abort masking of the rest of the request.
-        try {
-          content[j] = redactUnknownPart(entry, patterns, session, track, path)
-        } catch {
-          // nothing more we can safely do here
-        }
-      }
+
+    // A message is structural: a `toJSON` hook would replace it wholesale when
+    // the request is serialized.
+    message = stripToJSON(message)
+
+    let content
+    try {
+      content = message.content
+    } catch {
+      content = undefined
+    }
+    const maskedContent = redactMessageContent(content, patterns, session, track, at)
+    if (maskedContent !== content) message = assignField(message, "content", maskedContent)
+    message = redactMessageFields(message, patterns, session, track, at)
+
+    messages = assignIndex(messages, i, message)
+  }
+
+  // Write the (possibly copied) array back so the caller keeps using it. This is
+  // the only place a frozen chain of containers can be repaired: everything above
+  // escalates its copy one level at a time.
+  if (messages !== request.messages) {
+    try {
+      request.messages = messages
+    } catch {
+      // `request` itself is frozen. Nothing more can be done, and the caller
+      // keeps its own reference; the entries were already masked where possible.
     }
   }
 }

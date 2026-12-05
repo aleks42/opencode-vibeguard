@@ -18,8 +18,20 @@ import { redactRequest, restoreToolInput } from "./targets.js"
  * tool receives real values while the transcript keeps only placeholders:
  *   - `tool.hook("execute.before")`
  *
- * Known V1 regression: OpenCode V2 has no `experimental.text.complete` equivalent,
- * so placeholders are NOT restored in the assistant's visible response text.
+ * Placeholders are recognised case-insensitively: a model routinely retypes one
+ * (most often lowercased, e.g. inside a Windows path), and that used to defeat
+ * restoration entirely.
+ *
+ * Known limitation: OpenCode 2.x exposes no hook that rewrites the assistant's
+ * visible response text before it is shown (`experimental.text.complete` from V1
+ * has no V2 equivalent). The nearest seam is `session.hook("http.response")`,
+ * which can rewrite the provider stream, but it runs *before* the turn is
+ * persisted, so restored text would land in the session transcript in cleartext.
+ * Also observed on 2.4.4: `ctx.aisdk.hook("language")` registers but does not
+ * fire for `aisdk:` providers, and the response stream is cancelled rather than
+ * flushed, so a trailing buffer cannot be drained in `flush()`.
+ * Therefore placeholders stay visible in the chat, and are only substituted back
+ * locally for tool arguments.
  *
  * NOTE: to reduce the risk of misuse, this plugin is a no-op when no config file
  * is found or `enabled=false`.

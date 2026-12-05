@@ -90,9 +90,11 @@ export function redactText(input, patterns, session, onMatch) {
   // Never redact a value that already is a VibeGuard placeholder. Otherwise a
   // generic rule such as `credentials` (which matches any token-ish run after an
   // Authorization header, including `__VG_*__`) would re-wrap its own output and
-  // break restoration. A candidate is skipped only when it lies entirely inside
-  // an existing placeholder span, so a real secret glued to a placeholder is
-  // still masked.
+  // break restoration. Two guards cooperate:
+  //   - a candidate lying entirely inside a placeholder span is dropped outright;
+  //   - a candidate that only *overlaps* a span (email, credentials) is split in
+  //     planning, so the placeholder survives byte-for-byte and the free parts
+  //     around it are still masked.
   const prefix = typeof session?.prefix === "string" && session.prefix ? session.prefix : "__VG_"
   const placeholderSpans = []
   for (const m of text.matchAll(getPlaceholderRegex(prefix))) {
@@ -174,7 +176,13 @@ export function redactText(input, patterns, session, onMatch) {
   })
 
   const planned = []
-  let covered = []
+  // Seed the covered set with the placeholder spans. A rule matching *across* a
+  // placeholder (an email address ending in `@corp.org` right after a token, a
+  // Bearer token glued to one) must mask only the free parts: swallowing the
+  // placeholder would orphan it, so `restoreText` would leave a literal token in
+  // the tool's arguments. Spans come from `matchAll` in ascending order, which is
+  // the invariant `subtractCovered` already relies on.
+  let covered = placeholderSpans.map((span) => ({ start: span.start, end: span.end }))
   for (const m of found) {
     const segments = subtractCovered(m.start, m.end, covered)
     for (const seg of segments) {
