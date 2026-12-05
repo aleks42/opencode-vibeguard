@@ -537,11 +537,11 @@ test("identity keys at a part root are kept while the same name nested in tool-c
   assert.match(part.input.id, PLACEHOLDER_RE)
 })
 
-test("a request root whose set trap lies and refuses delete fails closed instead of sending plaintext", () => {
-  // Read-back guard: the set trap reports success but stores nothing, and delete
-  // is refused. The masked value never lands, so the hook must throw rather than
-  // ship plaintext. This is deliberate fail-closed behaviour: the field can be
-  // neither written nor deleted, so the hook refuses instead of sending it.
+test("a request root whose set trap lies still masks the field through defineProperty", () => {
+  // The set trap reports success but stores nothing, and delete is refused. A
+  // plain assignment would be a lie here, so the install uses `defineProperty`,
+  // which the proxy does not override: the masked value does land and the
+  // plaintext never reaches the wire. No throw is needed once masking succeeds.
   const { track } = makeTrack()
   const innerTarget = { token: "SECRET_COPY" }
   const innerProxy = new Proxy(innerTarget, {
@@ -568,10 +568,8 @@ test("a request root whose set trap lies and refuses delete fails closed instead
     },
   })
 
-  assert.throws(
-    () => redactRequest(request, makePatterns(), makeSession(), track),
-    /could not mask request field "options"/,
-  )
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), track))
+  assert.doesNotMatch(JSON.stringify(request.options), /SECRET_COPY/)
 })
 
 test("a keyword rule does not rename the root's model key reached through a back-reference", () => {
@@ -754,4 +752,294 @@ test("a clean options payload with no toJSON hook is kept by identity and values
   assert.equal(request.options, clean)
   assert.equal(request.options.temperature, 0.2)
   assert.equal(request.options.headers.accept, "json")
+})
+
+test("array options with a non-enumerable toJSON that returns a secret does not leak after JSON.stringify", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const options = [1, 2]
+  Object.defineProperty(options, "toJSON", {
+    value: () => ({ leaked: "SECRET_ARRAY_HOOK" }),
+    enumerable: false,
+    configurable: true,
+  })
+  const request = { system: [], messages: [], options }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_ARRAY_HOOK/)
+})
+
+test("providerOptions with a non-enumerable toJSON that returns a secret does not leak after JSON.stringify", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const providerOptions = { x: "clean" }
+  Object.defineProperty(providerOptions, "toJSON", {
+    value: () => ({ leaked: "SECRET_PROVIDER_HOOK" }),
+    enumerable: false,
+    configurable: true,
+  })
+  const request = { system: [], messages: [], providerOptions }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_PROVIDER_HOOK/)
+})
+
+test("metadata with a non-enumerable toJSON that returns a secret does not leak after JSON.stringify", () => {
+  const session = makeSession()
+  const { track } = makeTrack()
+  const metadata = { x: "clean" }
+  Object.defineProperty(metadata, "toJSON", {
+    value: () => ({ leaked: "SECRET_METADATA_HOOK" }),
+    enumerable: false,
+    configurable: true,
+  })
+  const request = { system: [], messages: [], metadata }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_METADATA_HOOK/)
+})
+
+test("a Proxy root whose set and delete traps lie is masked through defineProperty", () => {
+  // The payload is frozen, so the in-place walk cannot mask it, and both traps
+  // claim success without acting. `defineProperty` is not overridden by this
+  // proxy, so the masked value still lands and the secret never reaches the wire.
+  const { track } = makeTrack()
+  const target = { system: [], messages: [], options: Object.freeze({ token: "SECRET_PROXY_ROOT" }) }
+  const request = new Proxy(target, {
+    set: () => true,
+    deleteProperty: () => true,
+    get: (t, k) => t[k],
+    getOwnPropertyDescriptor: (t, k) => ({ value: t[k], configurable: true, enumerable: true, writable: true }),
+  })
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), track))
+  assert.doesNotMatch(JSON.stringify(request.options), /SECRET_PROXY_ROOT/)
+})
+
+test("a Proxy root whose defineProperty trap also lies fails closed", () => {
+  // With every write strategy lying there is no way to install the mask, so the
+  // hook must throw instead of shipping the plaintext.
+  const { track } = makeTrack()
+  const target = { system: [], messages: [], options: Object.freeze({ token: "SECRET_ALL_LIE" }) }
+  const request = new Proxy(target, {
+    set: () => true,
+    deleteProperty: () => true,
+    defineProperty: () => true,
+    get: (t, k) => t[k],
+    getOwnPropertyDescriptor: (t, k) => ({ value: t[k], configurable: true, enumerable: true, writable: true }),
+  })
+
+  assert.throws(
+    () => redactRequest(request, makePatterns(), makeSession(), track),
+    /could not mask request field "options"/,
+  )
+})
+
+test("options inherited from a prototype getter is masked on a direct read", () => {
+  // `JSON.stringify` never lists an inherited property, so asserting on the
+  // serialized request would pass even with no masking at all. The real leak
+  // vector is a direct `request.options` read, which regenerates the plaintext
+  // on every access, so that is what must be checked.
+  const session = makeSession()
+  const { track } = makeTrack()
+  const proto = {
+    get options() {
+      return { token: "SECRET_PROTO_GETTER" }
+    },
+  }
+  const request = Object.create(proto)
+  request.system = []
+  request.messages = []
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), session, track))
+
+  const direct = JSON.stringify(request.options)
+  assert.doesNotMatch(direct, /SECRET_PROTO_GETTER/)
+  assert.match(direct, PLACEHOLDER_RE)
+  // The field was inherited, so it must not become enumerable and change what
+  // the provider receives.
+  assert.doesNotMatch(JSON.stringify(request), /SECRET_PROTO_GETTER/)
+})
+
+test("a root that refuses both the define and the assignment still drops the field through delete", () => {
+  // Reachability pin for the delete fallback: this proxy rejects `defineProperty`
+  // and ignores assignments, but performs a real delete. Removing the delete
+  // fallback would turn a maskable request into a throw, i.e. an outage for a
+  // request that has a safe outcome.
+  const { track } = makeTrack()
+  const target = { system: [], messages: [], options: Object.freeze({ token: "SECRET_DELETE_PATH" }) }
+  const request = new Proxy(target, {
+    defineProperty: () => false,
+    set: () => true,
+    deleteProperty(t, k) {
+      delete t[k]
+      return true
+    },
+    get: (t, k) => t[k],
+    getOwnPropertyDescriptor: (t, k) => Object.getOwnPropertyDescriptor(t, k),
+  })
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), track))
+  assert.equal(request.options, undefined)
+})
+test("a root whose get returns a fresh copy on every read still sends the masked value", () => {
+  // A proxy `get` that serialises-and-parses on each read hides an in-place mask:
+  // the walk mutates one throwaway copy while the next read recreates the
+  // plaintext. The decision must therefore come from a read-back of the field,
+  // not from "did the walk change anything".
+  const { track } = makeTrack()
+  const store = { system: [], messages: [], options: { token: "SECRET_COPYING_GET" } }
+  const request = new Proxy(store, {
+    get(t, k) {
+      const value = t[k]
+      return value && typeof value === "object" && !Array.isArray(value)
+        ? JSON.parse(JSON.stringify(value))
+        : value
+    },
+    set(t, k, value) {
+      t[k] = value
+      return true
+    },
+    defineProperty(t, k, descriptor) {
+      Object.defineProperty(t, k, descriptor)
+      return true
+    },
+    getOwnPropertyDescriptor(t, k) {
+      return Object.getOwnPropertyDescriptor(t, k)
+    },
+  })
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), track))
+  assert.doesNotMatch(JSON.stringify(store.options), /SECRET_COPYING_GET/)
+  assert.match(JSON.stringify(store.options), PLACEHOLDER_RE)
+})
+
+test("a class instance whose secret lives in a prototype getter is masked on a direct read", () => {
+  // JSON.stringify never calls an inherited getter, so the serialized form was clean
+  // before the fix. The direct read is the real leak vector and must return undefined
+  // once the masked plain copy is installed.
+  class RequestOptions {
+    constructor() {
+      this.temperature = 0.1
+    }
+    get token() {
+      return "SECRET_PROTO_INSTANCE"
+    }
+  }
+  const request = { system: [], messages: [], options: new RequestOptions() }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request.options), /SECRET_PROTO_INSTANCE/)
+  assert.equal(request.options.token, undefined)
+})
+
+test("a prototype getter two levels up is masked and serialises as a placeholder", () => {
+  const grandparent = {}
+  Object.defineProperty(grandparent, "options", {
+    get() {
+      return { token: "SECRET_TWO_LEVELS" }
+    },
+    configurable: true,
+  })
+  const parent = Object.create(grandparent)
+  const request = Object.create(parent)
+  request.system = []
+  request.messages = []
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request.options), /SECRET_TWO_LEVELS/)
+  assert.match(JSON.stringify(request.options), PLACEHOLDER_RE)
+})
+
+test("a prototype getter returning a primitive string is masked on a direct read", () => {
+  const proto = {}
+  Object.defineProperty(proto, "options", {
+    get() {
+      return "SECRET_PRIMITIVE_GETTER"
+    },
+    configurable: true,
+  })
+  const request = Object.create(proto)
+  request.system = []
+  request.messages = []
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request.options), /SECRET_PRIMITIVE_GETTER/)
+  assert.match(String(request.options), PLACEHOLDER_RE)
+})
+
+test("a clean class instance on a frozen root does not throw and keeps its values", () => {
+  // Guards the other direction: the non-plain check must not turn a clean frozen
+  // payload into a throw on a frozen root.
+  class CleanOptions {
+    constructor() {
+      this.temperature = 0.2
+    }
+  }
+  const request = Object.freeze({
+    sessionID: "ses_frozen_class",
+    model: Object.freeze({ providerID: "p", id: "m" }),
+    system: Object.freeze([]),
+    messages: Object.freeze([]),
+    options: Object.freeze(new CleanOptions()),
+  })
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), makeTrack().track))
+  assert.equal(request.options.temperature, 0.2)
+})
+
+test("back-reference with a non-plain model keeps options and masks the token", () => {
+  // Regression: a class-instance model is non-plain even after masking, so the
+  // read-back used to reject the installed copy and the whole options field was
+  // deleted. The installed copy itself is proof of masking.
+  class Model {
+    constructor() {
+      this.providerID = "p"
+      this.id = "m"
+    }
+  }
+  const request = { sessionID: "s", model: new Model(), agent: "build", kind: "primary", system: [], messages: [] }
+  request.options = { temperature: 0.1, apiToken: "SECRET_BACKREF", parent: request }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.ok(request.options !== undefined)
+  assert.equal(request.options.temperature, 0.1)
+  assert.doesNotMatch(JSON.stringify(request.options.apiToken), /SECRET_BACKREF/)
+  assert.equal(request.sessionID, "s")
+  assert.equal(request.agent, "build")
+})
+
+test("back-reference with a plain model keeps options and masks the token (control)", () => {
+  const request = { sessionID: "s", model: { providerID: "p", id: "m" }, agent: "build", kind: "primary", system: [], messages: [] }
+  request.options = { temperature: 0.1, apiToken: "SECRET_BACKREF_PLAIN", parent: request }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.ok(request.options !== undefined)
+  assert.equal(request.options.temperature, 0.1)
+  assert.doesNotMatch(JSON.stringify(request.options.apiToken), /SECRET_BACKREF_PLAIN/)
+})
+
+test("providerOptions as a class instance with a prototype getter does not leak the getter value", () => {
+  class ProviderOptions {
+    constructor() {
+      this.reasoningEffort = "low"
+    }
+    get token() {
+      return "SECRET_PO_INSTANCE"
+    }
+  }
+  const request = { system: [], messages: [], providerOptions: new ProviderOptions() }
+
+  redactRequest(request, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.doesNotMatch(JSON.stringify(request.providerOptions), /SECRET_PO_INSTANCE/)
+  assert.equal(request.providerOptions.token, undefined)
 })

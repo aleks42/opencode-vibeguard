@@ -885,10 +885,11 @@ function redactRequestFields(request, patterns, session, track) {
   // depth (`options.kind = "<secret>"`), which is data and must be masked.
   const ignore = (container, key) => container === request && REQUEST_ROOT_PROTECTED.has(key)
   for (const key of REQUEST_PAYLOAD_KEYS) {
-    // An accessor on the root regenerates its value on every read, so masking the
-    // object it returned is not durable: `request[key]` hands the plaintext back
-    // the next time. Such a field must be *installed*, never masked in place.
-    const live = isAccessorField(request, key)
+    // A getter-backed field (own or inherited) regenerates its value on every
+    // read, and a proxy `get` can return a fresh copy. Masking such an object in
+    // place is not durable: `request[key]` would hand the plaintext back. The
+    // install path and the read-back check after the walk handle that, so the
+    // walk itself does not need to know which kind of field it is.
     let item
     try {
       item = request[key]
@@ -911,13 +912,22 @@ function redactRequestFields(request, patterns, session, track) {
     } else {
       continue
     }
-    // `masked === item` normally means "nothing to do, keep the identity". A copy
-    // path always returns a new object, so equivalence is compared by value: a
-    // frozen payload with nothing to hide produces a verbatim copy and must not be
-    // installed (a rejected write would otherwise fail the hook for no reason).
-    // For an accessor the identity is a throwaway and the field still leaks, so the
-    // field is installed regardless.
-    if (!live && isEquivalentPayload(masked, item)) continue
+    // The field is not necessarily what it looks like. A proxy `get` can hand
+    // back a fresh copy on every read, in which case an in-place mask lands in a
+    // throwaway object while the provider still reads the plaintext. The truth is
+    // what the field returns *now*, so it is read back and installed whenever the
+    // mask did not actually land. A getter-backed field regenerates its value, so
+    // this check is what sends it to the install path too.
+    if (readBackMasked(request, key, masked)) continue
+    // A clean payload that the walk could not rewrite in place (a class instance
+    // or a sealed value) is not improved by an install it cannot perform, and
+    // throwing would turn a valid request into an outage for nothing. A value
+    // that hides something from the walk (an accessor anywhere on its prototype
+    // chain, a serialization hook, a callable) always goes to the install path,
+    // and so does `masked === item`: that means the walk mutated an object it
+    // does not own (the value a getter just returned), which the read-back has
+    // already rejected.
+    if (masked !== item && !hidesFromWalk(item) && isEquivalentPayload(masked, item)) continue
     installRequestField(request, key, masked)
   }
 }
@@ -985,18 +995,6 @@ function isEquivalentPayload(a, b, depth = 0, seen = new Map()) {
   return true
 }
 
-/** True when `object[key]` is backed by a getter (its value is regenerated). */
-function isAccessorField(object, key) {
-  try {
-    const descriptor = Object.getOwnPropertyDescriptor(object, key)
-    return Boolean(descriptor && (descriptor.get || descriptor.set))
-  } catch {
-    // A hostile root: assume the worst, so the value is installed rather than
-    // assumed to be maskable in place.
-    return true
-  }
-}
-
 /**
  * Install a masked value on the request root, verifying that the write took.
  *
@@ -1006,21 +1004,49 @@ function isAccessorField(object, key) {
  * check, and a mismatch means the original is still live on the wire.
  */
 function installRequestField(request, key, masked) {
+  // A plain assignment is not enough on its own: on a getter without a setter
+  // (own or inherited) it throws in strict mode, and a `delete` that "succeeds"
+  // because there is no OWN property leaves an inherited getter answering with
+  // the plaintext. Defining an own data property is the only write that both
+  // shadows an inherited accessor and replaces a configurable own one, so it is
+  // tried first. Every strategy ends in the same read-back check below, because
+  // the boolean `delete` returns is not proof that the value is gone.
+  // Preserve the original enumerability so the serialized shape does not change:
+  // an own enumerable field stays enumerable, and a field that was inherited (or
+  // absent) stays out of `JSON.stringify`, exactly as before. The masked value is
+  // then still what a direct `request[key]` read returns.
+  let enumerable = false
+  try {
+    const own = Object.getOwnPropertyDescriptor(request, key)
+    enumerable = Boolean(own && own.enumerable)
+  } catch {
+    enumerable = true
+  }
+  try {
+    Object.defineProperty(request, key, {
+      value: masked,
+      writable: true,
+      enumerable,
+      configurable: true,
+    })
+    if (readBackMasked(request, key, masked)) return
+  } catch {
+    // Non-configurable, a frozen root or a hostile trap: try the next strategy.
+  }
   try {
     request[key] = masked
-    if (request[key] === masked) return
+    if (readBackMasked(request, key, masked)) return
   } catch {
-    // Frozen root or an accessor without a setter: fall through to the delete.
+    // A getter without a setter or a non-writable property: fall through.
   }
   try {
     // Removing the field is fail-closed: the provider gets no value at all
-    // instead of the plaintext. A rejected delete means the request itself is
-    // not configurable, and there is no safe outcome left.
-    if (delete request[key]) return
-    if (!Object.prototype.hasOwnProperty.call(request, key)) return
+    // instead of the plaintext.
+    delete request[key]
   } catch {
     // Non-configurable: nothing can be removed either.
   }
+  if (readBackMasked(request, key, masked)) return
   // A frozen root is the documented limitation: the transcript branches hit the
   // same wall and keep their copy to themselves rather than failing the call, so
   // a sealed request degrades to a no-op here too. Turning it into a throw would
@@ -1033,6 +1059,126 @@ function installRequestField(request, key, masked) {
   }
   if (frozen) return
   throw new Error(`vibeguard: could not mask request field "${key}"`)
+}
+
+/**
+ * True when the field now reads back as masked (or absent).
+ *
+ * This is the authoritative check, and it is why the walk cannot decide on its
+ * own that "nothing was masked": a proxy `get` can return a fresh copy on every
+ * read, so a mask applied in place lands in a throwaway object while the next
+ * read still returns the plaintext. Only what the field returns *now* matters.
+ *
+ * Identity is not enough: a getter returns a fresh object on every read, so an
+ * unchanged field looks like a different object each time. Equality is therefore
+ * structural. An absent field (`undefined`) cannot leak anything and counts as
+ * installed — that is the fail-closed delete outcome.
+ *
+ * Structural equality only describes own enumerable data. A class instance can
+ * keep a secret in a prototype getter (`JSON.stringify` never sees it, a direct
+ * read does), and a frozen or accessor-backed value cannot have been produced by
+ * the in-place walk at all. In those cases the comparison would say "already
+ * masked" while a direct read still returns the plaintext, so the value is
+ * treated as not installed and routed to the install path, which builds a plain
+ * masked copy.
+ */
+function readBackMasked(object, key, masked) {
+  let now
+  try {
+    now = object[key]
+  } catch {
+    return false
+  }
+  if (now === undefined) return true
+  // The installed value itself is the strongest possible evidence: it is the
+  // masked copy this hook built, so it has no prototype getter and no
+  // serialization hook of its own. This matters when the copy legitimately
+  // contains a non-plain *protected reference* (a payload field pointing back at
+  // the request root, whose `model` is a class instance): the structural checks
+  // below would reject that copy forever, and the field would be deleted as if
+  // nothing had been installed.
+  if (now === masked) return true
+  let plain
+  try {
+    plain = !containsNonPlain(now)
+  } catch {
+    plain = false
+  }
+  if (!plain) return false
+  return isEquivalentPayload(now, masked)
+}
+
+/**
+ * True when the payload walk cannot see or mask everything in `value`.
+ *
+ * The walk only reads own enumerable data properties. Two things escape it:
+ * an accessor (its value is regenerated on every read, and an inherited one is
+ * not in `Object.keys` at all), and a serialization hook or a callable, which
+ * `JSON.stringify` would still use. For those shapes "the walk produced an
+ * equivalent copy" does not mean "nothing to hide" — the walk never looked.
+ *
+ * A plain class instance with only data fields hides nothing, so a clean one is
+ * left alone instead of being forced through an install that a sealed property
+ * would turn into an outage.
+ */
+function hidesFromWalk(value, seen = new Set(), depth = 0) {
+  if (!value || typeof value !== "object") return false
+  if (depth > MAX_DEPTH) return true
+  if (seen.has(value)) return false
+  seen.add(value)
+  let ownDescriptors
+  try {
+    if (hasToJSON(value)) return true
+    ownDescriptors = Object.getOwnPropertyDescriptors(value)
+  } catch {
+    return true
+  }
+  for (const descriptor of Object.values(ownDescriptors)) {
+    if (descriptor.get || descriptor.set) return true
+  }
+  let proto
+  try {
+    proto = Object.getPrototypeOf(value)
+  } catch {
+    return true
+  }
+  while (proto && proto !== Object.prototype && proto !== null) {
+    let descriptors
+    try {
+      descriptors = Object.getOwnPropertyDescriptors(proto)
+    } catch {
+      return true
+    }
+    for (const key of Object.keys(descriptors)) {
+      const descriptor = descriptors[key]
+      if (!descriptor.get && !descriptor.set) continue
+      // An own data property shadows the inherited accessor, so the own
+      // descriptor decides (own accessors were rejected above).
+      if (!Object.prototype.hasOwnProperty.call(value, key)) return true
+    }
+    try {
+      proto = Object.getPrototypeOf(proto)
+    } catch {
+      return true
+    }
+  }
+  let keys
+  try {
+    keys = Object.keys(value)
+  } catch {
+    return true
+  }
+  for (const key of keys) {
+    let item
+    try {
+      item = value[key]
+    } catch {
+      return true
+    }
+    if (typeof item === "function") return true
+    if (hidesFromWalk(item, seen, depth + 1)) return true
+  }
+  return false
 }
 
 /** Fields a `text`/`reasoning`/`compaction` branch has already masked itself. */
