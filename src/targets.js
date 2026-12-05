@@ -1,5 +1,5 @@
 import { redactText } from "./engine.js"
-import { maskKeys, redactDeep, restoreDeep } from "./deep.js"
+import { maskKeys, redactDeep, restoreDeep, isJsonDataValueKey, isSchemaStructureValue } from "./deep.js"
 import { restoreText } from "./restore.js"
 import { types } from "node:util"
 
@@ -236,7 +236,7 @@ function containsNonPlain(value, seen = new Set(), depth = 0) {
 }
 
 /** Redact a possibly-string, possibly-object value (returns the replacement). */
-function redactValue(value, patterns, session, onMatch, pathPrefix, ignore) {
+function redactValue(value, patterns, session, onMatch, pathPrefix, ignore, preserveKeys = false) {
   if (typeof value === "string") {
     if (!value) return value
     return redactText(value, patterns, session, collect(onMatch, pathPrefix)).text
@@ -254,11 +254,22 @@ function redactValue(value, patterns, session, onMatch, pathPrefix, ignore) {
     // an element it does not own. Anything non-plain (at any depth) is still
     // payload of a known part, so it must fail closed — return a masked copy
     // instead of passing the original through.
-    return maskUnknownValue(value, patterns, session, collectUnknown(onMatch), pathPrefix, new Map(), 0, false, ignore)
+    return maskUnknownValue(
+      value,
+      patterns,
+      session,
+      collectUnknown(onMatch),
+      pathPrefix,
+      new Map(),
+      0,
+      false,
+      ignore,
+      preserveKeys,
+    )
   }
   // `redactDeep` masks values in place and keys by copy-on-write; a hostile
   // container that rejects a key rename is returned as a masked copy.
-  return redactDeep(value, patterns, session, onMatch, pathPrefix, ignore)
+  return redactDeep(value, patterns, session, onMatch, pathPrefix, ignore, preserveKeys)
 }
 
 /**
@@ -515,7 +526,7 @@ const REDACTED_MARKER = "[redacted]"
  * (e.g. a Proxy whose `ownKeys` throws) yield `REDACTED_MARKER` — never the
  * original — so the fail-closed guarantee holds for hostile inputs too.
  */
-function maskUnknownValue(value, patterns, session, track, path, cache, depth, root, ignore) {
+function maskUnknownValue(value, patterns, session, track, path, cache, depth, root, ignore, preserveKeys = false) {
   if (typeof value === "string") {
     const matched = []
     const masked = redactText(value, patterns, session, (m) => matched.push(m)).text
@@ -553,7 +564,7 @@ function maskUnknownValue(value, patterns, session, track, path, cache, depth, r
         out[i] = null
         continue
       }
-      out[i] = maskUnknownValue(item, patterns, session, track, `${path}[${i}]`, cache, depth + 1, false, ignore)
+      out[i] = maskUnknownValue(item, patterns, session, track, `${path}[${i}]`, cache, depth + 1, false, ignore, preserveKeys)
     }
     return out
   }
@@ -578,6 +589,14 @@ function maskUnknownValue(value, patterns, session, track, path, cache, depth, r
       continue
     }
     if (key === "toJSON" || typeof item === "function") continue
+    // A key-preserved shape keeps its structural values too, decided by value
+    // shape so a tool descriptor named `required` is not taken for a keyword.
+    // `depth` counts containers below the catalogue: 0 is `tools` itself (keys
+    // are tool names), 1 is a descriptor, 2+ is inside its schema.
+    if (preserveKeys && depth >= 2 && isSchemaStructureValue(key, item)) {
+      out[key] = item
+      continue
+    }
     // A field the caller protects (protocol identity reached through a
     // back-reference to the request root) is copied verbatim, name and value.
     if (typeof ignore === "function" && ignore(value, key, item)) {
@@ -587,14 +606,41 @@ function maskUnknownValue(value, patterns, session, track, path, cache, depth, r
     if (root && IDENTIFIER_KEYS.has(key)) {
       // Only a scalar identifier is protocol identity; a container under an
       // identifier key is payload and must still be masked.
-      out[key] = typeof item === "string" ? item : maskUnknownValue(item, patterns, session, track, `${path}.${key}`, cache, depth + 1, false, ignore)
+      out[key] =
+        typeof item === "string"
+          ? item
+          : maskUnknownValue(
+              item,
+              patterns,
+              session,
+              track,
+              `${path}.${key}`,
+              cache,
+              depth + 1,
+              false,
+              ignore,
+              preserveKeys && !(depth >= 2 && isJsonDataValueKey(key, item)),
+            )
       continue
     }
-    out[key] = maskUnknownValue(item, patterns, session, track, `${path}.${key}`, cache, depth + 1, false, ignore)
+    out[key] = maskUnknownValue(
+      item,
+      patterns,
+      session,
+      track,
+      `${path}.${key}`,
+      cache,
+      depth + 1,
+      false,
+      ignore,
+      preserveKeys && !(depth >= 2 && isJsonDataValueKey(key, item)),
+    )
   }
   // Keys are payload here as well: an unknown part or a tool payload can carry a
   // secret as a field name. `IDENTIFIER_KEYS` stay verbatim only at the part
-  // root, exactly like their scalar values.
+  // root, exactly like their scalar values. A `preserveKeys` walk owns a shape
+  // whose names are a contract with the model (`tools`), so it keeps them all.
+  if (preserveKeys) return out
   return maskKeys(
     out,
     patterns,
@@ -831,18 +877,29 @@ function redactMessageFields(message, patterns, session, track, at) {
 }
 
 /**
- * Request-level fields that carry provider settings rather than transcript text.
+ * Request-level fields that carry provider settings or tool metadata rather than
+ * transcript text.
  *
  * `options` is `Record<string, unknown>` by contract, `providerOptions` is handed
  * to the provider SDK, and `metadata` is free-form: none of them is a closed
  * numeric shape, so a header value, a provider override carrying a key, or a
- * tagged customer id can sit in any of them. They are masked like any other
- * payload (values and keys), while the rest of the request root is either the
- * transcript (`system`, `messages`, handled by the branches below) or protocol
- * identity (`sessionID`, `model`, `agent`, `kind`) that opencode routes on and
- * that must stay byte-exact.
+ * tagged customer id can sit in any of them. `tools` is the tool catalogue the
+ * model reads before it decides what to call (`Record<name, { description,
+ * input }>`, where `input` is the tool's JSON Schema). All four are masked like
+ * any other payload, while the rest of the request root is either the transcript
+ * (`system`, `messages`, handled by the branches below) or protocol identity
+ * (`sessionID`, `model`, `agent`, `kind`) that opencode routes on and that must
+ * stay byte-exact.
+ *
+ * Order is not significant. A payload field can hold a reference to the request
+ * root (`options.parent = request`), and a copy taken of the root does read
+ * `request.tools` at that moment, but `relinkCopies` repairs every surviving
+ * pointer to a copied container afterwards, so the copy ends up on the masked
+ * catalogue whichever field is walked first (verified with `tools` first and
+ * last against a frozen `tools` plus a frozen `options` holder: no leak either
+ * way). Keeping `tools` first is a preference, not a requirement.
  */
-const REQUEST_PAYLOAD_KEYS = ["options", "providerOptions", "metadata"]
+const REQUEST_PAYLOAD_KEYS = ["tools", "options", "providerOptions", "metadata"]
 
 /**
  * Request-root fields that must survive a walk that reaches back to the root.
@@ -854,6 +911,10 @@ const REQUEST_PAYLOAD_KEYS = ["options", "providerOptions", "metadata"]
  * is scoped by an `ignore` predicate (`deep.js`), so the root's identity keys are
  * skipped wherever the walk meets them. `system`/`messages` are handled by their
  * own branches and are not `options`-shaped payload, so they are skipped too.
+ * `tools` is in the payload list, but it is masked by its own key-preserving
+ * branch; a payload cycle reaching back to the root must not walk it with key
+ * masking on (a renamed tool name breaks dispatch), so it is skipped here as
+ * well.
  */
 const REQUEST_ROOT_PROTECTED = new Set([
   "sessionID",
@@ -862,6 +923,7 @@ const REQUEST_ROOT_PROTECTED = new Set([
   "kind",
   "system",
   "messages",
+  "tools",
 ])
 
 /**
@@ -908,7 +970,20 @@ function redactRequestFields(request, patterns, session, track) {
       if (!item) continue
       masked = redactText(item, patterns, session, track("request", { at: key })).text
     } else if (typeof item === "object") {
-      masked = redactValue(item, patterns, session, track("request", { at: key }), key, ignore)
+      // `tools` is the one payload whose key names are a contract with the
+      // model: a tool is dispatched by its name and its `input` JSON Schema
+      // names the arguments a tool call is validated against. Its string values
+      // (descriptions, titles, enum entries, defaults) are still masked, but a
+      // rename would break the call, so this walk keeps every key verbatim.
+      masked = redactValue(
+        item,
+        patterns,
+        session,
+        track("request", { at: key }),
+        key,
+        ignore,
+        key === "tools",
+      )
     } else {
       continue
     }
@@ -1320,3 +1395,4 @@ export function restoreToolInput(input, session, onRestore) {
   if (input && typeof input === "object") return restoreDeep(input, session, onRestore)
   return input
 }
+

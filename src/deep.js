@@ -8,6 +8,74 @@ function isPlainObject(value) {
   return proto === Object.prototype || proto === null
 }
 
+/**
+ * JSON Schema keywords whose value is **data**, not structure: an object key
+ * inside them is payload and must be masked like anywhere else. `tools` keeps
+ * keys because names are a dispatch contract, but that contract does not extend
+ * into a `default` value, a `const` or an `examples` entry — a secret there is
+ * data the provider has no reason to see.
+ *
+ * Two gates keep a *name* from being mistaken for the keyword. First the value
+ * shape: a tool or a schema property called `enum`/`examples` holds an object
+ * descriptor, not an array. Second the depth (`depth >= 2` at the call sites):
+ * at the catalogue root the keys are tool names, so a tool called `example`
+ * keeps its `properties` names, while a real `default`/`const` only ever appears
+ * inside a schema. The residual is `default`/`const`/`example` used as an actual
+ * tool name, which cannot be shape-gated (their legitimate value is anything)
+ * and would lose key preservation inside that one descriptor; tool arguments
+ * still restore the names, so the call passes.
+ */
+const JSON_DATA_VALUE_KEYS = new Set(["default", "const", "examples", "enum", "example"])
+
+/** True when a JSON Schema keyword holds data, so its inner keys are payload again. */
+export function isJsonDataValueKey(key, value) {
+  if (!JSON_DATA_VALUE_KEYS.has(key)) return false
+  // `enum`/`examples` are arrays by definition, so a descriptor under that name
+  // (an object) is not data and must keep its names.
+  if (key === "enum" || key === "examples") return Array.isArray(value)
+  return true
+}
+
+/**
+ * Recognise a JSON Schema keyword whose *value* is structure, not free text.
+ *
+ * A `preserveKeys` walk keeps every key name because the model dispatches on it
+ * (`tools`), but structural values have the same problem: masking a
+ * `required: ["customer_id"]` entry while `properties` keeps `customer_id`
+ * produces a schema that contradicts itself, and the provider then rejects every
+ * tool call. The same goes for a `$ref` that would stop resolving and a `type`
+ * that would stop being a type.
+ *
+ * The keyword name alone is not enough to decide: the walk also visits names that
+ * are *data* — a tool called `type`, a schema property called `required` — and
+ * those must still be masked. So the value **shape** decides: a `type` is exempt
+ * only while it is a string (a tool descriptor under that name is an object), a
+ * `required` only while it is an array, a `dependentRequired` only while it is a
+ * name-to-names map. Free text (`description`, `title`, `examples`, `enum`,
+ * `default`) is always masked; `enum`/`default` values are restored in tool
+ * arguments like any other placeholder. `const` is data and is never exempt.
+ */
+export function isSchemaStructureValue(key, value) {
+  switch (key) {
+    case "type":
+    case "format":
+    case "pattern":
+    case "$ref":
+    case "$schema":
+    case "$id":
+      return typeof value === "string"
+    case "required":
+      return Array.isArray(value) && value.every((entry) => typeof entry === "string")
+    case "dependentRequired":
+      if (!value || typeof value !== "object" || Array.isArray(value)) return false
+      return Object.values(value).every(
+        (entry) => Array.isArray(entry) && entry.every((name) => typeof name === "string"),
+      )
+    default:
+      return false
+  }
+}
+
 function childPath(base, key) {
   return base ? `${base}.${key}` : String(key)
 }
@@ -328,8 +396,14 @@ export function restoreDeep(value, session, onRestore, pathPrefix = "") {
  * @param {{ getOrCreatePlaceholder(original: string, category: string): string }} session
  * @param {(match: { category: string, placeholder: string, start: number, end: number, field: string, original: string }) => void} [onMatch] optional match collector (for DEBUG logging)
  * @param {string} [pathPrefix] label prepended to every reported field path
+ * @param {(container: unknown, key: string, value: unknown) => boolean} [ignore] skip a key entirely (value and name)
+ * @param {boolean} [preserveKeys] mask values only, never rename a key. Used for
+ *   shapes whose key names are a contract with the model (the `tools` catalogue:
+ *   tool names are dispatched by name, JSON Schema property names are the
+ *   argument names a tool call is validated against), so a rename would break
+ *   the call rather than protect anything.
  */
-export function redactDeep(value, patterns, session, onMatch, pathPrefix = "", ignore) {
+export function redactDeep(value, patterns, session, onMatch, pathPrefix = "", ignore, preserveKeys = false) {
   const seen = new WeakSet()
   // Masked copies produced for containers that reject a key rename. Tracked so a
   // container referenced twice (a shared config object in tool args) is masked at
@@ -338,7 +412,7 @@ export function redactDeep(value, patterns, session, onMatch, pathPrefix = "", i
   const collect = (field) =>
     typeof onMatch === "function" ? (match) => onMatch({ ...match, field }) : undefined
 
-  const walk = (node, nodePath) => {
+  const walk = (node, nodePath, keyNamesAreData = false, depth = 0) => {
     if (!node || typeof node !== "object") return node
     if (seen.has(node)) return copies.get(node) ?? node
     seen.add(node)
@@ -353,7 +427,7 @@ export function redactDeep(value, patterns, session, onMatch, pathPrefix = "", i
           // A nested container may come back as a masked copy (a sealed or frozen
           // one rejects a key rename), so the result must be written back;
           // discarding it would leave the original secret in place.
-          const next = walk(v, path)
+          const next = walk(v, path, keyNamesAreData, depth + 1)
           if (next !== v) node[i] = next
         }
       }
@@ -368,10 +442,24 @@ export function redactDeep(value, patterns, session, onMatch, pathPrefix = "", i
       // A field the caller protects (protocol identity reached through a
       // back-reference to the request root) is neither masked nor renamed.
       if (typeof ignore === "function" && ignore(node, key, v)) continue
+      // A key-preserved shape can still carry structural *values*: masking a
+      // schema's `required: ["customer_id"]` while `properties` keeps
+      // `customer_id` yields a self-contradicting schema, and the provider
+      // rejects every tool call against it. The value shape decides, so a tool
+      // descriptor that happens to be named `required` is still masked.
+      // The exemption stops inside a data-valued keyword: `default: { type:
+      // "<secret>" }` is data, and its `type` is not a schema keyword. It also
+      // does not apply at the catalogue root (`depth <= 1`), where the keys are
+      // tool names: a malformed `tools: { type: "<secret>" }` is a string
+      // descriptor, not a schema keyword, and must be masked.
+      if (preserveKeys && !keyNamesAreData && depth >= 2 && isSchemaStructureValue(key, v)) continue
+      // A JSON Schema keyword that holds data ends the dispatch contract: keys
+      // inside a `default`/`const`/`examples` value are payload, not names.
+      const childKeyNamesAreData = keyNamesAreData || (depth >= 2 && isJsonDataValueKey(key, v))
       if (typeof v === "string") {
         node[key] = redactText(v, patterns, session, collect(path)).text
       } else if (v && typeof v === "object") {
-        const next = walk(v, path)
+        const next = walk(v, path, childKeyNamesAreData, depth + 1)
         if (next !== v) node[key] = next
       }
     }
@@ -380,6 +468,10 @@ export function redactDeep(value, patterns, session, onMatch, pathPrefix = "", i
     // id>"]`). The walk above only rewrites values, so keys are masked last.
     // `maskKeys` deletes and re-assigns, which a plain writable object accepts;
     // if a hostile container rejects it, the copy it returns is propagated.
+    // A `preserveKeys` walk owns a shape whose names are a contract with the
+    // model, so it keeps every key verbatim and masks values only — except
+    // inside a data-valued keyword, where the names are ordinary payload again.
+    if (preserveKeys && !keyNamesAreData) return node
     const out = maskKeys(
       node,
       patterns,
@@ -398,3 +490,4 @@ export function redactDeep(value, patterns, session, onMatch, pathPrefix = "", i
   // been walked (a copy may only be produced after the reference was visited).
   return relinkCopies(masked, copies)
 }
+
