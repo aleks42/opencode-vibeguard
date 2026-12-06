@@ -1,13 +1,6 @@
 import { createHmac, randomBytes } from "node:crypto"
 
-function sanitizeCategory(input) {
-  const raw = String(input ?? "").trim()
-  if (!raw) return "TEXT"
-  const upper = raw.toUpperCase()
-  const safe = upper.replace(/[^A-Z0-9_]/g, "_").replace(/_+/g, "_")
-  if (!safe) return "TEXT"
-  return safe
-}
+import { escapeRegex, sanitizeCategory } from "./util.js"
 
 function toHexLower(buffer) {
   return Buffer.from(buffer).toString("hex")
@@ -184,7 +177,7 @@ export class PlaceholderSession {
 }
 
 export function getPlaceholderRegex(prefix) {
-  const escaped = String(prefix).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const escaped = escapeRegex(prefix)
   // Pattern: __VG_CATEGORY_HASH12__ or __VG_CATEGORY_HASH12_N__
   // Case-insensitive: models routinely lowercase or capitalize parts of a
   // placeholder (e.g. a Windows path such as `__vg_client_<hash>__.bcl`). This

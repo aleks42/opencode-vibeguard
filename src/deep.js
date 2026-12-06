@@ -1,5 +1,6 @@
 import { restoreText } from "./restore.js"
 import { redactText } from "./engine.js"
+import { copyArray } from "./util.js"
 
 function isPlainObject(value) {
   if (!value || typeof value !== "object") return false
@@ -82,27 +83,6 @@ function childPath(base, key) {
 
 function indexPath(base, index) {
   return `${base}[${index}]`
-}
-
-/**
- * Copy an array without consulting `Symbol.iterator` or `Symbol.species`.
- *
- * `[...node]` calls a user-supplied iterator (which may throw and fail the whole
- * tool call), and `node.slice()` mints the result through `Symbol.species`, so an
- * `Array` subclass would come back with the same prototype. A plain index loop
- * does neither.
- */
-function copyArray(node) {
-  const length = Number(node.length) || 0
-  const out = new Array(length)
-  for (let i = 0; i < length; i++) {
-    try {
-      out[i] = node[i]
-    } catch {
-      // An index trap that throws: leave a hole rather than abort.
-    }
-  }
-  return out
 }
 
 /**

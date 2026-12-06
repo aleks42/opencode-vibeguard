@@ -40,9 +40,10 @@ import { redactRequest, restoreToolInput } from "./targets.js"
 /** Hook kinds that carry the transcript and therefore need redaction. */
 const REDACT_HOOKS = ["context", "compaction", "generate", "title"]
 
+/** `categories` in a stable, readable order: `EMAIL:2,INN:1`. */
 function formatCategories(categories) {
   return [...categories.entries()]
-    .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+    .sort(([a], [b]) => (a === b ? 0 : a < b ? -1 : 1))
     .map(([name, count]) => `${name}:${count}`)
     .join(",")
 }

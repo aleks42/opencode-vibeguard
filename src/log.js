@@ -143,7 +143,6 @@ export function createLogger(options = {}) {
   runRetention(now())
 
   return {
-    enabled,
     level,
     get path() {
       return resolveFile(now())

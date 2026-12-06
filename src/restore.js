@@ -1,8 +1,5 @@
 import { getPlaceholderRegex } from "./session.js"
-
-function escapeRegex(value) {
-  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-}
+import { escapeRegex } from "./util.js"
 
 /**
  * Extract the category from a placeholder without touching the original value.

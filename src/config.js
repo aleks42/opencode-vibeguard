@@ -3,24 +3,32 @@ import * as fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 
+/** `ttl` units, in milliseconds. The parsing regex is derived from these keys. */
+const DURATION_UNITS_MS = { ms: 1, s: 1000, m: 60 * 1000, h: 60 * 60 * 1000, d: 24 * 60 * 60 * 1000 }
+
+// Longest key first, so `ms` is tried before `m`/`s`. Deriving the alternation
+// from the table keeps the two from drifting, and the sort makes the order
+// independent of how the table happens to be written.
+const DURATION_RE = new RegExp(
+  `^(\\d+(?:\\.\\d+)?)(${Object.keys(DURATION_UNITS_MS)
+    .sort((a, b) => b.length - a.length)
+    .join("|")})$`,
+)
+
+/** Default `ttl` when the config says nothing or says something unparseable: 1 hour. */
+const DEFAULT_TTL_MS = 60 * 60 * 1000
+
 function parseDurationMs(input) {
   const raw = String(input ?? "").trim()
-  if (!raw) return 60 * 60 * 1000
+  if (!raw) return DEFAULT_TTL_MS
 
-  const m = raw.match(/^(\d+(?:\.\d+)?)(ms|s|m|h|d)$/)
-  if (!m) return 60 * 60 * 1000
+  const m = raw.match(DURATION_RE)
+  if (!m) return DEFAULT_TTL_MS
 
   const value = Number(m[1])
-  const unit = m[2]
-  if (!Number.isFinite(value) || value < 0) return 60 * 60 * 1000
+  if (!Number.isFinite(value) || value < 0) return DEFAULT_TTL_MS
 
-  if (unit === "ms") return value
-  if (unit === "s") return value * 1000
-  if (unit === "m") return value * 60 * 1000
-  if (unit === "h") return value * 60 * 60 * 1000
-  if (unit === "d") return value * 24 * 60 * 60 * 1000
-
-  return 60 * 60 * 1000
+  return value * DURATION_UNITS_MS[m[2]]
 }
 
 function readJson(filepath) {
@@ -64,7 +72,8 @@ function normalizeConfig(raw) {
   }
 }
 
-export function getConfigCandidates(directory) {
+/** Config file candidates, in lookup order. Only `loadConfig` needs this. */
+function getConfigCandidates(directory) {
   const dir = String(directory ?? process.cwd())
   const home = os.homedir()
   const globalConfig = path.join(home, ".config", "opencode", "vibeguard.config.json")

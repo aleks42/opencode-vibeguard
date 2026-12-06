@@ -1,9 +1,7 @@
 import { redactText } from "./engine.js"
 import { maskKeys, redactDeep, restoreDeep, isJsonDataValueKey, isSchemaStructureValue } from "./deep.js"
 import { restoreText } from "./restore.js"
-import { types } from "node:util"
-
-const isProxy = types.isProxy
+import { copyArray, isProxy } from "./util.js"
 
 /**
  * OpenCode V2 request shapes (see `@opencode/ai` `schema/messages`):
@@ -120,27 +118,6 @@ function hasToJSON(value) {
   } catch {
     return true
   }
-}
-
-/**
- * Copy an array without consulting `Symbol.iterator` or `Symbol.species`.
- *
- * `[...node]` calls a user-supplied iterator (which may throw, failing the whole
- * tool call) and `node.slice()` mints the result through `Symbol.species`, so an
- * `Array` subclass would come back with the same prototype — and the same
- * `toJSON` hook that has to be dropped. A plain index loop does neither.
- */
-function copyArray(node) {
-  const length = Number(node.length) || 0
-  const out = new Array(length)
-  for (let i = 0; i < length; i++) {
-    try {
-      out[i] = node[i]
-    } catch {
-      // An index trap that throws: leave a hole rather than abort.
-    }
-  }
-  return out
 }
 
 /**

@@ -1,11 +1,4 @@
-function sanitizeCategory(input) {
-  const raw = String(input ?? "").trim()
-  if (!raw) return "TEXT"
-  const upper = raw.toUpperCase()
-  const safe = upper.replace(/[^A-Z0-9_]/g, "_").replace(/_+/g, "_")
-  if (!safe) return "TEXT"
-  return safe
-}
+import { escapeRegex, sanitizeCategory } from "./util.js"
 
 /**
  * Lightweight compatibility for Go-style `(?i)` / `(?m)` leading flags
@@ -1029,7 +1022,7 @@ export function buildPatternSet(patterns) {
       // Literal, case-insensitive substring with alphanumeric/dot/dash boundaries:
       // `example.com` skips `user@example.com` but not `myexample.com`, and
       // `127.0.0.1` skips the IP but not `127.0.0.10` or a placeholder tail.
-      const escaped = entry.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      const escaped = escapeRegex(entry)
       try {
         return new RegExp(`(?<![\\w.-])${escaped}(?![\\w.-])`, "i")
       } catch {
