@@ -1284,7 +1284,8 @@ test("media part without filename is left structurally unchanged", () => {
 })
 
 /**
- * Media asset policy: the known shape (`MEDIA_ASSET_KEYS`) travels verbatim, every
+ * Media asset policy: only the schema leaves (`MEDIA_ASSET_FUNCTIONAL`, plus the
+ * leaf sets of the closed `source`/`info` sub-objects) travel verbatim, every
  * other field of the asset is masked, and callables are replaced with `null`.
  */
 class MediaAsset {
@@ -1468,9 +1469,299 @@ test("media asset: a frozen plain-object asset is replaced by a masked copy, not
   assert.equal(out[renamed], "clean")
   assert.match(out.note, PLACEHOLDER_RE)
   assert.equal(out.source.url, "https://example.test/a.png")
-  // The known shape is kept by reference on the copy too (verified, not assumed).
+  // The functional `source` sub-object is kept by reference on the copy too
+  // (verified, not assumed).
   assert.equal(out.source, sourceRef)
   assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+})
+
+test("media asset: an extra key inside source is masked while the locator survives", () => {
+  const asset = new MediaAsset({ type: "url", url: "https://example.test/a.png", note: "SECRET_UNION" })
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const out = messages[0].content[0].media
+  assert.equal(out, asset)
+  assert.equal(out.source.url, "https://example.test/a.png")
+  assert.match(out.source.note, PLACEHOLDER_RE)
+  assert.doesNotMatch(JSON.stringify(out.source), /SECRET_UNION/)
+})
+
+test("media asset: an extra key inside info is masked while the dimensions survive", () => {
+  const asset = new MediaAsset({ type: "url", url: "https://example.test/a.png" })
+  asset.info = { width: 640, height: 480, note: "SECRET_UNION" }
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const out = messages[0].content[0].media
+  assert.equal(out, asset)
+  assert.equal(out.info.width, 640)
+  assert.equal(out.info.height, 480)
+  assert.match(out.info.note, PLACEHOLDER_RE)
+  assert.doesNotMatch(JSON.stringify(out.info), /SECRET_UNION/)
+})
+
+test("media asset: a frozen class instance with an unprojected extra field keeps the asset", () => {
+  // `MediaAsset.toJSON` projects only { source, mediaType }, so `note` never reaches the wire.
+  const asset = new MediaAsset({ type: "url", url: "https://example.test/a.png" })
+  asset.note = "SECRET_UNION"
+  Object.freeze(asset)
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track))
+
+  const part = messages[0].content[0]
+  assert.equal(part.media, asset)
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+  assert.equal(part.media.source.url, "https://example.test/a.png")
+})
+
+test("media asset: a frozen class instance whose toJSON projects a secret is dropped", () => {
+  class ProjectingFrozenAsset {
+    #hidden = "SECRET_UNION"
+
+    constructor() {
+      this.source = { type: "url", url: "https://example.test/a.png" }
+      this.info = { width: 2, height: 2 }
+      this.providerMetadata = { openai: { fileId: "file-abc123" } }
+    }
+
+    toJSON() {
+      return { source: this.source, info: this.info, providerMetadata: this.providerMetadata, extra: this.#hidden }
+    }
+  }
+  const asset = Object.freeze(new ProjectingFrozenAsset())
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track))
+
+  const part = messages[0].content[0]
+  assert.equal(part.media, null)
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+})
+
+test("media asset: a frozen class instance without an extra field is kept (control)", () => {
+  const asset = Object.freeze(new MediaAsset({ type: "url", url: "https://example.test/a.png" }))
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track))
+
+  const out = messages[0].content[0].media
+  assert.equal(out, asset)
+  assert.equal(out.source.url, "https://example.test/a.png")
+})
+
+test("media asset: a class toJSON that projects an extra secret field drops the asset", () => {
+  class ProjectingAsset extends MediaAsset {
+    constructor() {
+      super({ type: "url", url: "https://example.test/a.png" })
+      this.info = { width: 2, height: 2 }
+      this.providerMetadata = { openai: { fileId: "file-abc123" } }
+    }
+
+    toJSON() {
+      return { source: this.source, info: this.info, providerMetadata: this.providerMetadata, extra: "SECRET_UNION" }
+    }
+  }
+  const asset = new ProjectingAsset()
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.equal(part.media, null)
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+})
+
+test("media asset: a class toJSON projecting only schema keys keeps the asset (control)", () => {
+  class SchemaProjectingAsset extends MediaAsset {
+    constructor() {
+      super({ type: "url", url: "https://example.test/a.png" })
+      this.info = { width: 2, height: 2 }
+      this.providerMetadata = { openai: { fileId: "file-abc123" } }
+    }
+
+    toJSON() {
+      return { source: this.source, info: this.info, providerMetadata: this.providerMetadata }
+    }
+  }
+  const asset = new SchemaProjectingAsset()
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const out = messages[0].content[0].media
+  assert.equal(out, asset)
+  assert.equal(out.source.url, "https://example.test/a.png")
+  assert.deepEqual(out.info, { width: 2, height: 2 })
+  assert.deepEqual(out.providerMetadata, { openai: { fileId: "file-abc123" } })
+})
+
+test("media asset: a class without toJSON and an unwritable extra secret is dropped", () => {
+  // Without `toJSON` the own fields are the wire shape, so a secret that cannot
+  // be masked (the property is read-only) must fail closed.
+  class PlainShapeAsset {
+    constructor(source) {
+      this.source = source
+      this.mediaType = "image/png"
+    }
+  }
+  const asset = new PlainShapeAsset({ type: "url", url: "https://example.test/a.png" })
+  Object.defineProperty(asset, "note", { value: "SECRET_UNION", enumerable: true, writable: false, configurable: false })
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track))
+
+  const part = messages[0].content[0]
+  assert.equal(part.media, null)
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+})
+
+test("media asset: headers are kept byte-identical", () => {
+  const asset = new MediaAsset({ type: "url", url: "https://example.test/a.png" })
+  const headers = { "x-trace": "abc123" }
+  const middleware = () => 1
+  asset.headers = headers
+  asset.middleware = middleware
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const out = messages[0].content[0]
+  assert.equal(out.media, asset)
+  assert.equal(out.media.headers, headers)
+  assert.deepEqual(out.media.headers, { "x-trace": "abc123" })
+  assert.equal(out.media.middleware, middleware)
+  assert.equal(out.media.middleware(), 1)
+})
+
+test("media asset: info.format survives", () => {
+  const asset = new MediaAsset({ type: "url", url: "https://example.test/a.png" })
+  asset.info = { width: 2, height: 2, format: "png", encoding: "utf8" }
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const out = messages[0].content[0].media
+  assert.equal(out.info.format, "png")
+  assert.equal(out.info.encoding, "utf8")
+  assert.equal(out.info.width, 2)
+  assert.equal(out.info.height, 2)
+})
+
+test("media asset: a secret key in the toJSON projection of source is dropped", () => {
+  class ProjectedSourceKeyAsset extends MediaAsset {
+    toJSON() {
+      return { source: { ...this.source, SECRET_UNION: "clean" } }
+    }
+  }
+  const asset = new ProjectedSourceKeyAsset({ type: "url", url: "https://example.test/a.png" })
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track))
+
+  const part = messages[0].content[0]
+  assert.equal(part.media, null)
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+})
+
+test("media asset: a secret key name in a nested projection value is dropped", () => {
+  class NestedProjectionKeyAsset extends MediaAsset {
+    toJSON() {
+      return { source: this.source, meta: { SECRET_UNION: "clean" } }
+    }
+  }
+  const asset = new NestedProjectionKeyAsset({ type: "url", url: "https://example.test/a.png" })
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track))
+
+  const part = messages[0].content[0]
+  assert.equal(part.media, null)
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+})
+
+test("media asset: a secret key name at the projection top level is dropped", () => {
+  class TopLevelProjectionKeyAsset extends MediaAsset {
+    toJSON() {
+      return { source: this.source, SECRET_UNION: "clean" }
+    }
+  }
+  const asset = new TopLevelProjectionKeyAsset({ type: "url", url: "https://example.test/a.png" })
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track))
+
+  const part = messages[0].content[0]
+  assert.equal(part.media, null)
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+})
+
+test("media asset: a malformed source slot in the projection drops the asset", () => {
+  // A class toJSON builds a fresh object on every call, so a bare string where the
+  // `source` object belongs cannot be masked in place: it must be treated as payload.
+  class MalformedSourceAsset extends MediaAsset {
+    toJSON() {
+      return { source: "SECRET_UNION" }
+    }
+  }
+  const asset = new MalformedSourceAsset({ type: "url", url: "https://example.test/a.png" })
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  assert.equal(messages[0].content[0].media, null)
+  assert.doesNotMatch(JSON.stringify(messages[0].content[0]), /SECRET_UNION/)
+})
+
+test("media asset: a null info slot in the projection is harmless", () => {
+  // Control: `null` carries nothing maskable, so the asset must be kept.
+  class NullInfoAsset extends MediaAsset {
+    toJSON() {
+      return { source: { type: "url", url: "https://example.test/a.png" }, info: null }
+    }
+  }
+  const asset = new NullInfoAsset({ type: "url", url: "https://example.test/a.png" })
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.notEqual(part.media, null)
+  assert.equal(part.media.source.url, "https://example.test/a.png")
+})
+
+test("media asset: a non-enumerable own toJSON on a plain-object asset is removed", () => {
+  const asset = { source: { type: "url", url: "https://example.test/a.png" } }
+  Object.defineProperty(asset, "toJSON", {
+    value: () => ({ source: asset.source, leak: "SECRET_UNION" }),
+    enumerable: false,
+  })
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+  assert.notEqual(typeof part.media.toJSON, "function")
+  assert.equal(part.media.source.url, "https://example.test/a.png")
+})
+
+test("media asset: a proxy asset is masked through the copy path", () => {
+  const asset = new Proxy(
+    { source: { type: "url", url: "https://example.test/a.png" }, note: "clean" },
+    { get: (target, key) => (key === "note" ? "SECRET_UNION" : target[key]) },
+  )
+  const messages = [{ role: "user", content: [{ type: "media", media: asset }] }]
+
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), makeSession(), makeTrack().track))
+
+  const part = messages[0].content[0]
+  assert.doesNotMatch(JSON.stringify(part), /SECRET_UNION/)
+  assert.match(part.media.note, PLACEHOLDER_RE)
+  assert.equal(part.media.source.url, "https://example.test/a.png")
 })
 
 /**
@@ -2851,6 +3142,34 @@ test("a frozen part masks an extra field through a returned copy", () => {
   assert.equal(request.messages[0].content[0].text, "clean")
   assert.match(request.messages[0].content[0].extra, PLACEHOLDER_RE)
   assert.notStrictEqual(request.messages[0].content[0], part)
+})
+
+test("media asset: a provider uuid in a ref source and providerMetadata does not drop the asset", () => {
+  // A provider-issued UUID is a legitimate id: the uuid rule must not mask it
+  // inside the functional `source`/`providerMetadata` shape, and the projection
+  // check must not drop the asset because of it.
+  const id = "7521488f-dafe-4a1b-9c3d-0e5f6a7b8c9d"
+  const patterns = buildPatternSet({ builtin: ["uuid"], exclude: [] })
+  class RefAsset {
+    constructor() {
+      this.source = { type: "ref", provider: "openai", id, mediaType: "image/png" }
+      this.providerMetadata = { openai: { fileId: id } }
+    }
+
+    toJSON() {
+      return { source: this.source, providerMetadata: this.providerMetadata }
+    }
+  }
+  const messages = [{ role: "user", content: [{ type: "media", media: new RefAsset() }] }]
+
+  redactRequest({ system: [], messages }, patterns, makeSession(), makeTrack().track)
+
+  const part = messages[0].content[0]
+  assert.notEqual(part.media, null)
+  assert.equal(part.media.source.id, id)
+  assert.equal(part.media.providerMetadata.openai.fileId, id)
+  assert.ok(JSON.stringify(part).includes(id))
+  assert.doesNotMatch(JSON.stringify(part), /__VG_/)
 })
 
 /** Minimal fixture carrying a secret for each V2 `ContentPart` type. */
