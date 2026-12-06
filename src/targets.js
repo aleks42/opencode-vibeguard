@@ -235,8 +235,18 @@ function maskRemainingFields(container, handled, source, patterns, session, trac
   }
   for (const key of Object.keys(container)) {
     if (handled.has(key)) continue
-    if (key === "toJSON") continue
-    const item = container[key]
+    // A getter can throw on read. Guarding here matters most for a *message*: a
+    // part is wrapped by `redactEntry`'s try/catch, a message is not, so an
+    // unguarded read aborted the whole hook and left every later field plaintext.
+    const read = tryRead(container, key)
+    if (!read.ok) continue
+    const item = read.value
+    // `toJSON` is a serialization hook only while it is a function; `stripToJSON`
+    // has already run, so a leftover callable is not data and keeps its name. A
+    // **non-function** `toJSON` is ordinary data (`JSON.stringify` emits it as a
+    // field), so it must be masked like any other value — skipping it shipped the
+    // secret verbatim.
+    if (key === "toJSON" && isCallable(item)) continue
     if (isCallable(item)) {
       // A callable is not data: a plain function vanishes from JSON, but one with
       // its own `toJSON` is serialized through it. Drop it rather than let it fall
@@ -262,7 +272,7 @@ function maskRemainingFields(container, handled, source, patterns, session, trac
     at,
     (key, item) =>
       handled.has(key) ||
-      key === "toJSON" ||
+      (key === "toJSON" && isCallable(item)) ||
       (IDENTIFIER_KEYS.has(key) && (item === null || typeof item !== "object")),
   )
 }
@@ -446,7 +456,18 @@ export function redactRequest(request, patterns, session, tracker) {
     // The request itself is serialized wholesale: a hook here emits whatever it
     // likes, bypassing both `system` and `messages`. It cannot be replaced (the
     // caller keeps the object), so the hook is removed in place.
-    stripToJSON(request)
+    const stripped = stripToJSON(request)
+    if (stripped !== request) {
+      // `stripToJSON` had to return a copy, which means the hook could not be
+      // removed from the live root: a frozen or non-configurable object with an
+      // own `toJSON`, or a root inheriting one from its prototype. The caller
+      // keeps the original, so the copy is lost and the next serialization still
+      // runs the hook — which replaces the entire request with whatever it
+      // returns. Unlike a single unmaskable field (`request-root.js` degrades
+      // silently there), this is the whole payload, so fail closed: a failed
+      // request is recoverable, a request the hook rewrote is not.
+      throw new Error("vibeguard: could not strip the request-level toJSON hook")
+    }
   }
 
   // The transcript goes first. A payload field can hold a reference to the

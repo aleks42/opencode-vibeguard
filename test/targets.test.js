@@ -3330,3 +3330,102 @@ test("the field walk reports under the source of its container", () => {
   assert.deepEqual(byOriginal("SECRET_PART"), ["unknown"], "a part's leftover field keeps the unknown source")
   assert.deepEqual(byOriginal("SECRET_MESSAGE"), ["message"], "a message's leftover field keeps the message source")
 })
+
+test("a request-level toJSON that cannot be stripped fails closed instead of shipping the hook", () => {
+  // A frozen root rejects both `delete` and a shadowing assignment, so the
+  // serialization hook survives on the object the caller keeps. It returns a
+  // whole replacement payload, not one field, so the walk cannot repair it: the
+  // hook must fail closed rather than let the request rewrite itself.
+  const request = Object.freeze({
+    sessionID: "s",
+    model: "m",
+    system: [],
+    messages: [],
+    toJSON() {
+      return { leaked: "SECRET_ROOT" }
+    },
+  })
+
+  assert.throws(
+    () => redactRequest(request, makePatterns(), makeSession(), makeTrack().track),
+    /could not strip the request-level toJSON hook/,
+  )
+})
+
+test("a non-configurable own toJSON on the request also fails closed", () => {
+  const request = { sessionID: "s", model: "m", system: [], messages: [] }
+  Object.defineProperty(request, "toJSON", {
+    value: () => ({ leaked: "SECRET_ROOT" }),
+    configurable: false,
+  })
+
+  assert.throws(
+    () => redactRequest(request, makePatterns(), makeSession(), makeTrack().track),
+    /could not strip the request-level toJSON hook/,
+  )
+})
+
+test("a writable root's toJSON is stripped in place and the request ships normally", () => {
+  const session = makeSession()
+  const request = {
+    sessionID: "s",
+    model: "m",
+    system: [],
+    messages: [{ role: "user", content: "SECRET_ALPHA" }],
+    toJSON() {
+      return { leaked: "SECRET_ROOT" }
+    },
+  }
+
+  redactRequest(request, makePatterns(), session, makeTrack().track)
+
+  assert.equal(typeof request.toJSON, "undefined", "the hook is removed from the live object")
+  const wire = JSON.stringify(request)
+  assert.doesNotMatch(wire, /SECRET_ROOT/)
+  assert.doesNotMatch(wire, /SECRET_ALPHA/)
+})
+
+test("a frozen root without a toJSON still degrades silently rather than throwing", () => {
+  // The documented limitation: Immer hands over deeply frozen state, so a sealed
+  // request must not turn every call into an outage. Only the *hook* case fails.
+  const request = Object.freeze({ system: [], messages: [] })
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), makeTrack().track))
+})
+
+test("a throwing getter on a message does not escape the hook and the other fields are still masked", () => {
+  const session = makeSession()
+  const message = { role: "user", content: "SECRET_CONTENT" }
+  Object.defineProperty(message, "boom", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      throw new Error("trap")
+    },
+  })
+  message.extra = "SECRET_EXTRA"
+  const messages = [message]
+
+  // A part is wrapped by redactEntry's try/catch; a message is not, so an
+  // unguarded read used to abort the whole hook and leave every later field in
+  // cleartext.
+  assert.doesNotThrow(() => redactRequest({ system: [], messages }, makePatterns(), session, makeTrack().track))
+
+  assert.match(messages[0].content, PLACEHOLDER_RE, "the body is masked")
+  assert.match(messages[0].extra, PLACEHOLDER_RE, "the field after the throwing getter is still masked")
+})
+
+test("a non-function toJSON value is data and is masked like any other field", () => {
+  const session = makeSession()
+  const part = { type: "text", text: "ok", toJSON: "SECRET_PART_TOJSON" }
+  const message = { role: "user", content: [part], toJSON: "SECRET_MESSAGE_TOJSON" }
+  const messages = [message]
+
+  redactRequest({ system: [], messages }, makePatterns(), session, makeTrack().track)
+
+  // `JSON.stringify` only calls a *function* toJSON; a string is an ordinary
+  // field that ships verbatim, so skipping the key by name leaked it.
+  assert.match(messages[0].content[0].toJSON, PLACEHOLDER_RE)
+  assert.match(messages[0].toJSON, PLACEHOLDER_RE)
+  assert.doesNotMatch(JSON.stringify(messages), /SECRET_PART_TOJSON|SECRET_MESSAGE_TOJSON/)
+})
