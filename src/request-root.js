@@ -9,6 +9,7 @@
  * root that may be frozen or getter-backed — so it lives in its own module.
  */
 
+import { relinkCopies } from "./deep.js"
 import { redactText } from "./engine.js"
 import { MAX_DEPTH, containsNonPlain, hasToJSON, hidesFromWalk, isCallable } from "./safe.js"
 import { redactValue } from "./unknown.js"
@@ -28,13 +29,13 @@ import { redactValue } from "./unknown.js"
  * (`sessionID`, `model`, `agent`, `kind`) that opencode routes on and that must
  * stay byte-exact.
  *
- * Order is not significant. A payload field can hold a reference to the request
- * root (`options.parent = request`), and a copy taken of the root does read
- * `request.tools` at that moment, but `relinkCopies` repairs every surviving
- * pointer to a copied container afterwards, so the copy ends up on the masked
- * catalogue whichever field is walked first (verified with `tools` first and
- * last against a frozen `tools` plus a frozen `options` holder: no leak either
- * way). Keeping `tools` first is a preference, not a requirement.
+ * Order is not significant, and it is not what keeps a back-reference safe. A
+ * payload field can hold a reference to the request root (`options.parent =
+ * request`), and a copy taken of the root does read `request.tools` at that
+ * moment. If `tools` is masked into a copy of its own later, the copy holds the
+ * original object; `relinkCopies` repairs that pointer once every field is
+ * installed, so the outcome does not depend on which field is walked first
+ * (verified with `tools` first and last against frozen payloads).
  */
 const REQUEST_PAYLOAD_KEYS = ["tools", "options", "providerOptions", "metadata"]
 
@@ -83,6 +84,10 @@ export function redactRequestFields(request, patterns, session, tracker) {
   // name alone would exempt a payload field called `kind` or `result` at any
   // depth (`options.kind = "<secret>"`), which is data and must be masked.
   const ignore = (container, key) => container === request && REQUEST_ROOT_PROTECTED.has(key)
+  // Payload fields that had to be replaced by a masked copy. A payload value can
+  // reach the request root, and the copy taken of it then holds the field as it
+  // is right now; the whole graph is repaired once every field is installed.
+  const replaced = new Map()
   for (const key of REQUEST_PAYLOAD_KEYS) {
     // A getter-backed field (own or inherited) regenerates its value on every
     // read, and a proxy `get` can return a fresh copy. Masking such an object in
@@ -141,7 +146,21 @@ export function redactRequestFields(request, patterns, session, tracker) {
     // already rejected.
     if (masked !== item && !hidesFromWalk(item) && isEquivalentPayload(masked, item)) continue
     installRequestField(request, key, masked)
+    // Only an installed copy leaves the original alive: the in-place walk mutates
+    // the object every reference already sees, so there is nothing to repair.
+    if (masked !== item && item && typeof item === "object") replaced.set(item, masked)
   }
+  // `REQUEST_ROOT_PROTECTED` keeps `tools` out of the payload walk, so a payload
+  // value that reaches the request root (`tools.doit.input.parent = request`) is
+  // copied with `tools` still bound to the **original** object. If that field is
+  // then masked into a copy of its own — a frozen catalogue, a class-backed
+  // asset — the back-reference inside the copy keeps the plaintext the copy was
+  // meant to replace (`JSON.stringify` throws on the cycle, but a cycle-tolerant
+  // serializer writes `"[Circular]"` and still ships everything before it). The
+  // repair is the same graph rewrite `deep.js` performs for a copied container,
+  // and it has to run after every field is installed, because a reference is only
+  // stale once its target has been replaced.
+  if (replaced.size > 0) relinkCopies(request, replaced)
 }
 
 /**

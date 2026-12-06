@@ -24,6 +24,18 @@ function makeTrack() {
   return { matches, track }
 }
 
+/** Serialize a graph that may contain a cycle, the way provider SDKs do. */
+function safeSerialize(input) {
+  const ancestors = []
+  return JSON.stringify(input, function (key, value) {
+    if (typeof value !== "object" || value === null) return value
+    while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) ancestors.pop()
+    if (ancestors.includes(value)) return "[Circular]"
+    ancestors.push(value)
+    return value
+  })
+}
+
 /** Freeze an object graph the way opencode V2 supplies immer-shaped state. */
 function deepFreeze(value) {
   if (value && typeof value === "object") {
@@ -1043,3 +1055,135 @@ test("providerOptions as a class instance with a prototype getter does not leak 
   assert.doesNotMatch(JSON.stringify(request.providerOptions), /SECRET_PO_INSTANCE/)
   assert.equal(request.providerOptions.token, undefined)
 })
+
+test("a payload back-reference does not keep the pre-mask copy of a replaced field", () => {
+  // `tools` is protected from the payload walk, so a value that reaches the
+  // request root carries a copy of the root in which `tools` is the ORIGINAL
+  // object. When `tools` is frozen it is masked into a copy of its own and
+  // installed on the root, and that back-reference kept pointing at the
+  // plaintext original.
+  //
+  // `JSON.stringify` throws on the cycle, so a plain serializer never ships it,
+  // but a cycle-tolerant one (`json-stringify-safe` and friends, which provider
+  // SDKs routinely use) writes `"[Circular]"` and serializes everything
+  // reachable before it, so the plaintext still goes out.
+  const { track } = makeTrack()
+  const request = { sessionID: "s", model: "m", system: [], messages: [] }
+  // Frozen, so masking has to replace it with a copy rather than mutate it in
+  // place. That is what makes the back-reference stale, and it keeps the fixture
+  // meaningful regardless of the order the payload fields are walked in.
+  const originalTools = Object.freeze({
+    doit: { description: "SECRET_DESC", input: Object.freeze({ type: "object", parent: request }) },
+  })
+  request.tools = originalTools
+  request.options = deepFreeze({ token: "SECRET_OPT" })
+
+  redactRequest(request, makePatterns(), makeSession(), track)
+
+  // The root field is masked, and the back-reference inside it was repointed at
+  // the installed copy instead of the original frozen object.
+  assert.notEqual(request.tools, originalTools, "tools was replaced by a masked copy")
+  const backref = request.tools.doit.input.parent
+  assert.notEqual(backref, request, "the root appears as a copy inside the payload")
+  assert.equal(backref.tools, request.tools, "the copy points at the installed tools")
+  assert.match(request.tools.doit.description, PLACEHOLDER_RE)
+
+  // The decisive check: cycle-tolerant serialization contains no plaintext.
+  const wire = safeSerialize(request)
+  assert.equal(wire.includes("SECRET_DESC"), false)
+  assert.equal(wire.includes("SECRET_OPT"), false)
+})
+
+test("the payload relink leaves an ordinary request byte-identical", () => {
+  // The repair only runs when a field was actually replaced, and then only
+  // rewrites references to the replaced object. A request without a
+  // back-reference must not change shape at all.
+  const { track } = makeTrack()
+  const request = {
+    sessionID: "s",
+    model: "m",
+    system: [],
+    messages: [{ role: "user", content: [{ type: "text", text: "SECRET_TEXT" }] }],
+    tools: deepFreeze({ doit: { description: "SECRET_DESC", input: { type: "object" } } }),
+    options: deepFreeze({ header: "SECRET_OPT" }),
+  }
+
+  redactRequest(request, makePatterns(), makeSession(), track)
+
+  const wire = JSON.stringify(request)
+  assert.equal(wire.includes("SECRET_DESC"), false)
+  assert.equal(wire.includes("SECRET_OPT"), false)
+  assert.equal(wire.includes("SECRET_TEXT"), false)
+  assert.deepEqual(Object.keys(request.tools), ["doit"], "tool names stay verbatim")
+  assert.deepEqual(Object.keys(request.tools.doit.input), ["type"], "schema keys stay verbatim")
+})
+
+test("the payload relink does not overflow on a deep request graph", () => {
+  // The relink pass reaches every container in the request, including the
+  // protocol fields the payload walk never descends into. `model` can be a long
+  // chain, and a recursive walk over it overflows the JS stack — a RangeError
+  // out of the hook fails a valid request before it is sent. The pass is
+  // iterative for this reason.
+  let model = { end: true }
+  for (let i = 0; i < 50_000; i++) model = { next: model }
+
+  const { track } = makeTrack()
+  const request = {
+    sessionID: "s",
+    model,
+    system: [],
+    messages: [],
+    options: deepFreeze({ token: "SECRET_OPT" }),
+  }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), track))
+  // Assert on the field itself rather than on a serialization: a graph this deep
+  // overflows `JSON.stringify` as well, which is a property of any serializer and
+  // not of the hook.
+  assert.match(request.options.token, PLACEHOLDER_RE)
+  assert.equal(request.options.token === "SECRET_OPT", false)
+})
+
+test(
+  "the payload relink terminates on a getter that mints a new object per read",
+  // Without a timeout a regression would hang the whole runner instead of failing
+  // this one test, which is how the recursive version behaved after the overflow
+  // stopped happening.
+  { timeout: 10_000 },
+  () => {
+    // A getter (or a Proxy `get` trap) that returns a fresh container on every
+    // read is a new node each time, so an identity set can never bound the walk.
+    // The recursive version only stopped because the stack overflowed and the
+    // throw was swallowed; an iterative walk would run until the heap was gone
+    // and hang the agent. The pass skips accessors and Proxies for this reason.
+    const minted = () => ({ get next() { return minted() } })
+    const proxy = () =>
+      new Proxy(
+        {},
+        {
+          ownKeys: () => ["next"],
+          getOwnPropertyDescriptor: () => ({ enumerable: true, configurable: true, value: proxy() }),
+        },
+      )
+
+    const { track } = makeTrack()
+    const request = {
+      sessionID: "s",
+      model: minted(),
+      system: [],
+      messages: [],
+      options: deepFreeze({ token: "SECRET_OPT" }),
+    }
+
+    assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), track))
+    assert.match(request.options.token, PLACEHOLDER_RE)
+
+    // The same shape behind a Proxy, in a payload field. The Proxy is dropped
+    // rather than walked, so the request stays serializable and the frozen
+    // `options` is still masked.
+    const proxied = { sessionID: "s", model: "m", system: [], messages: [], metadata: proxy() }
+    proxied.options = deepFreeze({ token: "SECRET_OPT" })
+    assert.doesNotThrow(() => redactRequest(proxied, makePatterns(), makeSession(), makeTrack().track))
+    assert.match(proxied.options.token, PLACEHOLDER_RE)
+  },
+)

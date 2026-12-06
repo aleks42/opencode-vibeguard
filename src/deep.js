@@ -1,6 +1,6 @@
 import { restoreText } from "./restore.js"
 import { redactText } from "./engine.js"
-import { copyArray } from "./util.js"
+import { copyArray, isProxy } from "./util.js"
 
 function isPlainObject(value) {
   if (!value || typeof value !== "object") return false
@@ -94,45 +94,68 @@ function indexPath(base, index) {
  * position of the original that was walked in place already maps to the copy
  * through `copies`; this pass rewrites the remaining references.
  *
- * A reference held by a container that rejects the write is left alone: such a
- * cyclic payload cannot be serialized to the provider (`JSON.stringify` throws on
- * any cycle), so it never reaches the wire.
+ * `JSON.stringify` throws on the cycle, so a plain serializer never ships it, but
+ * a cycle-tolerant one (`json-stringify-safe` and friends, which provider SDKs
+ * routinely use) writes `"[Circular]"` for the repeat and serializes everything
+ * reachable before it — including the plaintext the copy was meant to replace.
+ *
+ * The request root calls this too, to repoint a payload back-reference at a
+ * payload field that was replaced by a masked copy rather than mutated in place.
+ * That is why the walk covers the whole graph and not just `copies`: the stale
+ * pointer can sit anywhere the payload reaches.
+ *
+ * The walk does not descend into an **accessor** or a **Proxy**. Both regenerate
+ * their value on every read, so `seen` can never terminate them: a getter (or a
+ * Proxy `get` trap) returning a fresh object per read is a new node every time,
+ * and a recursive walk was only saved from hanging by a stack overflow it then
+ * swallowed. They are also not repairable in place — writing to a getter-only
+ * property does nothing — so a back-reference behind one is left as it is. That
+ * is a documented limitation, and it cannot leak anything the existing masking
+ * did not already handle: the object holding such a reference is itself already
+ * a masked copy, and `maskUnknownValue` replaces a Proxy or an accessor-backed
+ * value outright rather than passing it through. Every other container is
+ * reachable by identity, which makes the walk finite without a node budget.
+ *
+ * A reference held by a container that rejects the write is left alone.
  */
-function relinkCopies(root, copies) {
+export function relinkCopies(root, copies) {
   const seen = new Set()
-  const visit = (node) => {
-    if (!node || typeof node !== "object" || seen.has(node)) return
+  // An explicit stack, not recursion: the walk reaches every container in the
+  // graph including the request root's `model`, which can be a long chain, and a
+  // recursive visit overflows the JS stack long before the graph is exhausted.
+  // Order is depth-first like the recursion it replaces; the result is identical
+  // because the pass only rewrites pointers and never depends on visit order.
+  const pending = [root]
+  while (pending.length > 0) {
+    const node = pending.pop()
+    if (!node || typeof node !== "object" || seen.has(node)) continue
+    // A Proxy can synthesize a different value per read, so it is not a node the
+    // walk can reason about; its own contents are masked elsewhere.
+    if (isProxy(node)) continue
     seen.add(node)
-    let keys
-    try {
-      keys = Object.keys(node)
-    } catch {
-      return
-    }
-    for (const key of keys) {
-      let value
-      try {
-        value = node[key]
-      } catch {
-        continue
-      }
+    // Neither call below can throw or run a getter: `node` is not a Proxy (that
+    // case was skipped above), and both the key list and the descriptor are read
+    // off the object's own shape. An accessor is recognised from the descriptor,
+    // never by reading the property, so a getter here is not invoked.
+    for (const key of Object.keys(node)) {
+      const descriptor = Object.getOwnPropertyDescriptor(node, key)
+      if (!descriptor || !("value" in descriptor)) continue
+      let value = descriptor.value
       if (value && typeof value === "object") {
         const copy = copies.get(value)
         if (copy !== undefined && copy !== value) {
           try {
             node[key] = copy
-            visit(copy)
-            continue
+            value = copy
           } catch {
             // A sealed container that holds the back-reference: nothing can be
             // written, and the cycle itself keeps it off the wire.
           }
         }
       }
-      visit(value)
+      pending.push(value)
     }
   }
-  visit(root)
   return root
 }
 
