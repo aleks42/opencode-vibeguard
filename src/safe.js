@@ -166,6 +166,48 @@ function hasAccessorProperty(value) {
 }
 
 /**
+ * True when an accessor is reachable only through the prototype chain.
+ *
+ * `hasAccessorProperty` inspects own descriptors, but a class getter lives on
+ * `ClassName.prototype`: `Object.keys` never lists it and `JSON.stringify`
+ * still serializes whatever it returns, so the payload walk cannot mask it. An
+ * own data property **shadows** the inherited accessor, which is why the test
+ * is `hasOwnProperty` and not "some descriptor has a getter".
+ *
+ * Every probe is guarded: a proxy in the chain can throw on `getPrototypeOf` or
+ * `getOwnPropertyDescriptors`, and an uninspectable chain hides its contents.
+ */
+function hasInheritedAccessor(value) {
+  let proto
+  try {
+    proto = Object.getPrototypeOf(value)
+  } catch {
+    return true
+  }
+  while (proto && proto !== Object.prototype && proto !== null) {
+    let descriptors
+    try {
+      descriptors = Object.getOwnPropertyDescriptors(proto)
+    } catch {
+      return true
+    }
+    for (const key of Object.keys(descriptors)) {
+      const descriptor = descriptors[key]
+      if (!descriptor.get && !descriptor.set) continue
+      // An own data property shadows the inherited accessor; own accessors are
+      // already rejected by `hasAccessorProperty`, so this read decides.
+      if (!Object.prototype.hasOwnProperty.call(value, key)) return true
+    }
+    try {
+      proto = Object.getPrototypeOf(proto)
+    } catch {
+      return true
+    }
+  }
+  return false
+}
+
+/**
  * True when serializing `value` would call a custom `toJSON` (own or inherited).
  *
  * A masked copy can drop the function, but an in-place walk cannot: `JSON.stringify`
@@ -361,42 +403,11 @@ export function hidesFromWalk(value, seen = new Set(), depth = 0) {
   if (depth > MAX_DEPTH) return true
   if (seen.has(value)) return false
   seen.add(value)
-  let ownDescriptors
-  try {
-    if (hasToJSON(value)) return true
-    ownDescriptors = Object.getOwnPropertyDescriptors(value)
-  } catch {
-    return true
-  }
-  for (const descriptor of Object.values(ownDescriptors)) {
-    if (descriptor.get || descriptor.set) return true
-  }
-  let proto
-  try {
-    proto = Object.getPrototypeOf(value)
-  } catch {
-    return true
-  }
-  while (proto && proto !== Object.prototype && proto !== null) {
-    let descriptors
-    try {
-      descriptors = Object.getOwnPropertyDescriptors(proto)
-    } catch {
-      return true
-    }
-    for (const key of Object.keys(descriptors)) {
-      const descriptor = descriptors[key]
-      if (!descriptor.get && !descriptor.set) continue
-      // An own data property shadows the inherited accessor, so the own
-      // descriptor decides (own accessors were rejected above).
-      if (!Object.prototype.hasOwnProperty.call(value, key)) return true
-    }
-    try {
-      proto = Object.getPrototypeOf(proto)
-    } catch {
-      return true
-    }
-  }
+  // A hook, an own accessor or an inherited one all produce a value the payload
+  // walk never reads, so "the walk produced an equivalent copy" would be a lie.
+  if (hasToJSON(value)) return true
+  if (hasAccessorProperty(value)) return true
+  if (hasInheritedAccessor(value)) return true
   let keys
   try {
     keys = Object.keys(value)

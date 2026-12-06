@@ -298,6 +298,19 @@ test("hidesFromWalk reports an inherited accessor that a data field does not sha
   assert.equal(hidesFromWalk(shadowed), false)
 })
 
+test("hidesFromWalk reports a toJSON that Object.keys cannot see", () => {
+  // `JSON.stringify` calls a `toJSON` regardless of its enumerability, so the
+  // own-key loop is not enough: a non-enumerable hook is invisible there. The
+  // `hasToJSON` probe must stay in front of that loop for exactly this shape.
+  const own = { a: 1 }
+  Object.defineProperty(own, "toJSON", { value() { return { leaked: "SECRET" } }, enumerable: false, configurable: true })
+  assert.equal(hidesFromWalk(own), true)
+
+  const proto = {}
+  Object.defineProperty(proto, "toJSON", { value() { return { leaked: "SECRET" } }, enumerable: false })
+  assert.equal(hidesFromWalk(Object.create(proto)), true)
+})
+
 test("hidesFromWalk does not loop on a cycle", () => {
   const cyclic = { name: "loop" }
   cyclic.self = cyclic
