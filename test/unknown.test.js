@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 
 import { buildPatternSet } from "../src/patterns.js"
 import { PlaceholderSession } from "../src/session.js"
+import { MAX_DEPTH } from "../src/safe.js"
 import { IDENTIFIER_KEYS, maskUnknownValue, redactValue, toTracker, withField } from "../src/unknown.js"
 
 // `redactValue` / `maskUnknownValue` are the fail-closed half of the request
@@ -117,7 +118,7 @@ test("maskUnknownValue masks an array element and keeps the array shape", () => 
   const patterns = makePatterns()
   const session = makeSession()
 
-  const result = maskUnknownValue(["SECRET_ALPHA", "plain"], patterns, session, () => {}, "list", new Map(), 0, false)
+  const result = maskUnknownValue(["SECRET_ALPHA", "plain"], { patterns, session, tracker: () => {} }, "list", false)
 
   assert.equal(Array.isArray(result), true)
   assert.match(result[0], PLACEHOLDER)
@@ -128,7 +129,7 @@ test("maskUnknownValue drops a callable array element", () => {
   const patterns = makePatterns()
   const session = makeSession()
 
-  const result = maskUnknownValue([() => "SECRET_ALPHA"], patterns, session, () => {}, "list", new Map(), 0, false)
+  const result = maskUnknownValue([() => "SECRET_ALPHA"], { patterns, session, tracker: () => {} }, "list", false)
 
   assert.deepEqual(result, [null])
 })
@@ -139,7 +140,7 @@ test("maskUnknownValue terminates a cycle instead of recursing forever", () => {
   const cyclic = { token: "SECRET_ALPHA" }
   cyclic.self = cyclic
 
-  const result = maskUnknownValue(cyclic, patterns, session, () => {}, "root", new Map(), 0, false)
+  const result = maskUnknownValue(cyclic, { patterns, session, tracker: () => {} }, "root", false)
 
   assert.match(result.token, PLACEHOLDER)
   assert.equal(result.self, result, "the cycle points at the masked copy")
@@ -158,7 +159,7 @@ test("maskUnknownValue replaces an uninspectable object with the marker, never t
     },
   )
 
-  const result = maskUnknownValue(hostile, patterns, session, () => {}, "root", new Map(), 0, false)
+  const result = maskUnknownValue(hostile, { patterns, session, tracker: () => {} }, "root", false)
 
   assert.equal(result, "[redacted]")
 })
@@ -167,9 +168,14 @@ test("maskUnknownValue uses the marker below MAX_DEPTH", () => {
   const patterns = makePatterns()
   const session = makeSession()
 
-  const result = maskUnknownValue({ a: 1 }, patterns, session, () => {}, "root", new Map(), 1000, false)
+  // The bound is internal now (a caller cannot inject a depth), so the test
+  // builds a genuinely deeper structure than MAX_DEPTH allows.
+  let deep = { leaf: "plain" }
+  for (let i = 0; i <= MAX_DEPTH + 2; i++) deep = { nested: deep }
 
-  assert.equal(result, "[redacted]")
+  const result = maskUnknownValue(deep, { patterns, session, tracker: () => {} }, "root", false)
+
+  assert.equal(JSON.stringify(result).includes("[redacted]"), true)
 })
 
 test("maskUnknownValue drops a callable object field, not just an array element", () => {
@@ -180,7 +186,7 @@ test("maskUnknownValue drops a callable object field, not just an array element"
   const fn = () => "SECRET_ALPHA"
   fn.toJSON = () => "SECRET_ALPHA"
 
-  const result = maskUnknownValue({ handler: fn, token: "SECRET_ALPHA" }, patterns, session, () => {}, "root", new Map(), 0, false)
+  const result = maskUnknownValue({ handler: fn, token: "SECRET_ALPHA" }, { patterns, session, tracker: () => {} }, "root", false)
 
   assert.equal("handler" in result, false, "the callable field must be dropped")
   assert.match(result.token, PLACEHOLDER)
@@ -198,7 +204,7 @@ test("maskUnknownValue drops a carried-over own toJSON field", () => {
     enumerable: true,
   })
 
-  const result = maskUnknownValue(payload, patterns, session, () => {}, "root", new Map(), 0, false)
+  const result = maskUnknownValue(payload, { patterns, session, tracker: () => {} }, "root", false)
 
   assert.equal("toJSON" in result, false)
   assert.equal(JSON.stringify(result).includes("SECRET_ALPHA"), false)
@@ -213,7 +219,7 @@ test("maskUnknownValue keeps a scalar identifier value verbatim at the root", ()
   // knowingly left alone. The alternative — a request the provider rejects —
   // is worse. Nested `name`/`type` fields are payload and *are* masked; see the
   // next test.
-  const result = maskUnknownValue({ type: "text", name: "SECRET_ALPHA" }, patterns, session, () => {}, "part", new Map(), 0, true)
+  const result = maskUnknownValue({ type: "text", name: "SECRET_ALPHA" }, { patterns, session, tracker: () => {} }, "part", true)
 
   assert.equal(result.type, "text")
   assert.equal(result.name, "SECRET_ALPHA")
@@ -225,7 +231,7 @@ test("maskUnknownValue masks a nested identifier key, unlike the root", () => {
   // The exemption is scoped to the protocol root. A `name` under a payload
   // object is data, and a secret parked there would otherwise ride along
   // verbatim — the same rule `redactRemainingFields` applies.
-  const result = maskUnknownValue({ wrapped: { type: "text", name: "SECRET_ALPHA" } }, patterns, session, () => {}, "part", new Map(), 0, true)
+  const result = maskUnknownValue({ wrapped: { type: "text", name: "SECRET_ALPHA" } }, { patterns, session, tracker: () => {} }, "part", true)
 
   assert.match(result.wrapped.name, PLACEHOLDER)
   assert.equal(JSON.stringify(result).includes("SECRET_ALPHA"), false)
@@ -235,11 +241,42 @@ test("maskUnknownValue keeps an identifier value verbatim at the root but masks 
   const patterns = makePatterns()
   const session = makeSession()
 
-  const scalar = maskUnknownValue({ id: "abc-123" }, patterns, session, () => {}, "part", new Map(), 0, true)
+  const scalar = maskUnknownValue({ id: "abc-123" }, { patterns, session, tracker: () => {} }, "part", true)
   assert.equal(scalar.id, "abc-123")
 
-  const container = maskUnknownValue({ id: { token: "SECRET_ALPHA" } }, patterns, session, () => {}, "part", new Map(), 0, true)
+  const container = maskUnknownValue({ id: { token: "SECRET_ALPHA" } }, { patterns, session, tracker: () => {} }, "part", true)
   assert.match(container.id.token, PLACEHOLDER, "a container under an identifier key is payload")
+})
+
+test("maskUnknownValue keeps every key when preserveKeys is set, but still masks values", () => {
+  const patterns = makePatterns()
+  const session = makeSession()
+
+  // `preserveKeys` owns a shape whose names are a contract with the model (the
+  // `tools` catalogue), so a key must never be renamed even when it looks like a
+  // secret. Values are still payload, including inside an array of schemas.
+  const tools = {
+    SECRET_TOOLNAME: {
+      description: "SECRET_DESC",
+      input: { allOf: [{ SECRET_PROPNAME: { type: "string" } }] },
+    },
+  }
+  const result = maskUnknownValue(tools, { patterns, session, tracker: () => {}, preserveKeys: true }, "tools", false)
+
+  assert.deepEqual(Object.keys(result), ["SECRET_TOOLNAME"], "a tool name is dispatched by name, never renamed")
+  const tool = result.SECRET_TOOLNAME
+  assert.match(tool.description, PLACEHOLDER, "a description is payload")
+  assert.deepEqual(Object.keys(tool.input.allOf[0]), ["SECRET_PROPNAME"], "a property name is a contract too")
+})
+
+test("maskUnknownValue masks keys by default, so the same payload loses its secret names", () => {
+  const patterns = makePatterns()
+  const session = makeSession()
+
+  const payload = { SECRET_TOOLNAME: { description: "SECRET_DESC" } }
+  const result = maskUnknownValue(payload, { patterns, session, tracker: () => {} }, "tools", false)
+
+  assert.equal(JSON.stringify(result).includes("SECRET_"), false)
 })
 
 test("IDENTIFIER_KEYS is the protocol identity list, not payload", () => {

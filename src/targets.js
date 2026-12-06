@@ -70,7 +70,7 @@ function redactSystemValue(system, patterns, session, tracker) {
     return system ? redactText(system, patterns, session, tracker("system", { at: "system" })).text : system
   }
   if (typeof system !== "object") return system
-  return maskUnknownValue(system, patterns, session, tracker, "system", new Map(), 0, false)
+  return maskUnknownValue(system, { patterns, session, tracker }, "system", false)
 }
 
 /**
@@ -120,7 +120,7 @@ function redactToolResult(result, patterns, session, onMatch, pathPrefix) {
   if (!result || typeof result !== "object") return result
   // `toJSON` bypasses the walk at serialization time.
   if (hasToJSON(result)) {
-    return maskUnknownValue(result, patterns, session, toTracker(onMatch), pathPrefix, new Map(), 0, false)
+    return maskUnknownValue(result, { patterns, session, tracker: toTracker(onMatch) }, pathPrefix, false)
   }
   const value = result.value
 
@@ -177,7 +177,7 @@ function redactToolResult(result, patterns, session, onMatch, pathPrefix) {
   }
 
   // Unknown or malformed shape: mask the whole thing rather than guess.
-  return maskUnknownValue(result, patterns, session, toTracker(onMatch), pathPrefix, new Map(), 0, false)
+  return maskUnknownValue(result, { patterns, session, tracker: toTracker(onMatch) }, pathPrefix, false)
 }
 
 /**
@@ -502,7 +502,7 @@ function redactTranscript(request, patterns, session, tracker) {
     return
   }
   if (messages && typeof messages === "object" && !Array.isArray(messages)) {
-    const masked = maskUnknownValue(messages, patterns, session, tracker, "messages", new Map(), 0, false)
+    const masked = maskUnknownValue(messages, { patterns, session, tracker }, "messages", false)
     try {
       request.messages = masked
     } catch {

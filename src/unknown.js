@@ -70,22 +70,11 @@ export function redactValue(value, patterns, session, onMatch, pathPrefix, ignor
     // an element it does not own. Anything non-plain (at any depth) is still
     // payload of a known part, so it must fail closed — return a masked copy
     // instead of passing the original through.
-    return maskUnknownValue(
-      value,
-      patterns,
-      session,
-      toTracker(onMatch),
-      pathPrefix,
-      new Map(),
-      0,
-      false,
-      ignore,
-      preserveKeys,
-    )
+    return maskUnknownValue(value, { patterns, session, tracker: toTracker(onMatch), ignore, preserveKeys }, pathPrefix, false)
   }
   // `redactDeep` masks values in place and keys by copy-on-write; a hostile
   // container that rejects a key rename is returned as a masked copy.
-  return redactDeep(value, patterns, session, onMatch, pathPrefix, ignore, preserveKeys)
+  return redactDeep(value, { patterns, session, onMatch, ignore }, pathPrefix, preserveKeys)
 }
 
 /**
@@ -151,7 +140,24 @@ function maskScalarText(value, patterns, session, tracker, path) {
   return masked
 }
 
-export function maskUnknownValue(value, patterns, session, tracker, path, cache, depth, root, ignore, preserveKeys = false) {
+/**
+ * Public entry point for the fail-closed walk.
+ *
+ * The invariants of one walk — rules, session, tracker, the `ignore` predicate
+ * and the key-preservation mode — travel together in `ctx` because they never
+ * change between the root and any descendant. What does change per node stays
+ * positional: the field path and `root` (whether this container is the part
+ * root, where identifier keys are protocol identity).
+ *
+ * Replacing the old ten-parameter signature is the point: `cache` used to sit
+ * eighth, between booleans, so `new Map()` was one misplaced argument away.
+ */
+export function maskUnknownValue(value, ctx, path, root) {
+  return walkUnknown(value, ctx, path, new Map(), 0, root, Boolean(ctx.preserveKeys))
+}
+
+function walkUnknown(value, ctx, path, cache, depth, root, preserveKeys) {
+  const { patterns, session, tracker, ignore } = ctx
   if (typeof value === "string") return maskScalarText(value, patterns, session, tracker, path)
   if (!value || typeof value !== "object") return value
   // Bound recursion: real requests are shallow; deeper content is dropped rather
@@ -203,7 +209,7 @@ export function maskUnknownValue(value, patterns, session, tracker, path, cache,
         out[i] = null
         continue
       }
-      out[i] = maskUnknownValue(item, patterns, session, tracker, `${path}[${i}]`, cache, depth + 1, false, ignore, preserveKeys)
+      out[i] = walkUnknown(item, ctx, `${path}[${i}]`, cache, depth + 1, false, preserveKeys)
     }
     return out
   }
@@ -242,38 +248,17 @@ export function maskUnknownValue(value, patterns, session, tracker, path, cache,
       out[key] = item
       continue
     }
+    const childPreserve = preserveKeys && !(depth >= 2 && isJsonDataValueKey(key, item))
     if (root && IDENTIFIER_KEYS.has(key)) {
       // Only a scalar identifier is protocol identity; a container under an
       // identifier key is payload and must still be masked.
       out[key] =
         typeof item === "string"
           ? item
-          : maskUnknownValue(
-              item,
-              patterns,
-              session,
-              tracker,
-              `${path}.${key}`,
-              cache,
-              depth + 1,
-              false,
-              ignore,
-              preserveKeys && !(depth >= 2 && isJsonDataValueKey(key, item)),
-            )
+          : walkUnknown(item, ctx, `${path}.${key}`, cache, depth + 1, false, childPreserve)
       continue
     }
-    out[key] = maskUnknownValue(
-      item,
-      patterns,
-      session,
-      tracker,
-      `${path}.${key}`,
-      cache,
-      depth + 1,
-      false,
-      ignore,
-      preserveKeys && !(depth >= 2 && isJsonDataValueKey(key, item)),
-    )
+    out[key] = walkUnknown(item, ctx, `${path}.${key}`, cache, depth + 1, false, childPreserve)
   }
   // Keys are payload here as well: an unknown part or a tool payload can carry a
   // secret as a field name. `IDENTIFIER_KEYS` stay verbatim only at the part
@@ -297,5 +282,5 @@ export function maskUnknownValue(value, patterns, session, tracker, path, cache,
  * Returns a masked copy (the caller replaces the original part with it).
  */
 export function redactUnknownPart(part, patterns, session, tracker, at) {
-  return maskUnknownValue(part, patterns, session, tracker, at, new Map(), 0, true)
+  return maskUnknownValue(part, { patterns, session, tracker }, at, true)
 }

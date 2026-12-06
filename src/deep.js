@@ -394,19 +394,24 @@ export function restoreDeep(value, session, onRestore, pathPrefix = "") {
  * placeholders (in place).
  * - Only walks Array / PlainObject
  * - Uses a WeakSet to avoid blowing the stack on cyclic references
+ *
+ * The invariants of one walk — the rules, the session and the collector — do not
+ * change between the root and any descendant, so they travel together in `ctx`.
+ * What does change per node stays positional: the field path and `preserveKeys`.
+ *
  * @param {unknown} value
- * @param {{ keywords: Array<{value:string,category:string}>, regex: Array<{pattern:string,flags:string,category:string}>, exclude: Array<RegExp> }} patterns
- * @param {{ getOrCreatePlaceholder(original: string, category: string): string }} session
- * @param {(match: { category: string, placeholder: string, start: number, end: number, field: string, original: string }) => void} [onMatch] optional match collector (for DEBUG logging)
+ * @param {{ patterns: object, session: object, onMatch?: (match: object) => void }} ctx
+ *   `onMatch` is an optional match collector (for DEBUG logging).
  * @param {string} [pathPrefix] label prepended to every reported field path
- * @param {(container: unknown, key: string, value: unknown) => boolean} [ignore] skip a key entirely (value and name)
  * @param {boolean} [preserveKeys] mask values only, never rename a key. Used for
  *   shapes whose key names are a contract with the model (the `tools` catalogue:
  *   tool names are dispatched by name, JSON Schema property names are the
  *   argument names a tool call is validated against), so a rename would break
- *   the call rather than protect anything.
+ *   the call rather than protect anything. A `ctx.ignore` predicate, when
+ *   present, skips a key entirely (value and name).
  */
-export function redactDeep(value, patterns, session, onMatch, pathPrefix = "", ignore, preserveKeys = false) {
+export function redactDeep(value, ctx, pathPrefix = "", preserveKeys = false) {
+  const { patterns, session, onMatch, ignore } = ctx
   const seen = new WeakSet()
   // Masked copies produced for containers that reject a key rename. Tracked so a
   // container referenced twice (a shared config object in tool args) is masked at
