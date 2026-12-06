@@ -6,10 +6,12 @@ import {
   assignField,
   assignIndex,
   containsNonPlain,
+  describeOpaqueScalar,
   hasToJSON,
   hidesFromWalk,
   isCallable,
   isPlainContainer,
+  isProxiedSequence,
   stripToJSON,
   tryRead,
 } from "../src/safe.js"
@@ -379,4 +381,131 @@ test("hidesFromWalk treats an uninspectable prototype in the chain as hiding", (
     },
   })
   assert.equal(hidesFromWalk(Object.create(opaqueChain)), true, "prototype read throws")
+})
+
+// A boxed primitive and a byte container are objects whose *enumerable keys are
+// indices*. Walking them key by key splits a secret into characters or bytes,
+// and the concatenation puts it back on the wire. These tests pin the classifier
+// that makes the walk handle the wrapped scalar instead.
+
+test("describeOpaqueScalar reports a boxed String with its text", () => {
+  const described = describeOpaqueScalar(new String("SECRET_ALPHA"))
+  assert.deepEqual(described, { kind: "text", text: "SECRET_ALPHA" })
+})
+
+test("describeOpaqueScalar reports byte containers as binary", () => {
+  assert.deepEqual(describeOpaqueScalar(Buffer.from("bytes")), { kind: "binary" })
+  assert.deepEqual(describeOpaqueScalar(new Uint8Array([1, 2, 3])), { kind: "binary" })
+  assert.deepEqual(describeOpaqueScalar(new DataView(new ArrayBuffer(4))), { kind: "binary" })
+  assert.deepEqual(describeOpaqueScalar(new ArrayBuffer(4)), { kind: "binary" })
+})
+
+test("describeOpaqueScalar unwraps a boxed number and boolean through the builtin", () => {
+  assert.deepEqual(describeOpaqueScalar(new Number(42)), { kind: "primitive", value: 42 })
+  assert.deepEqual(describeOpaqueScalar(new Boolean(false)), { kind: "primitive", value: false })
+})
+
+test("describeOpaqueScalar drops a symbol or bigint wrapper, which has no JSON form", () => {
+  // A bigint wrapper makes `JSON.stringify` throw and a symbol wrapper vanishes;
+  // neither has a wire form to preserve, so both are dropped instead of unwrapped.
+  assert.deepEqual(describeOpaqueScalar(Object(Symbol("x"))), { kind: "drop" })
+  assert.deepEqual(describeOpaqueScalar(Object(10n)), { kind: "drop" })
+})
+
+test("describeOpaqueScalar unwraps through the builtin, not an overridden valueOf", () => {
+  // `valueOf` is user code: a subclass can return a secret, or an object that
+  // holds one. The builtin reads the internal slot instead, so neither leaks.
+  class Sneaky extends Number {
+    valueOf() {
+      return "SECRET_ALPHA"
+    }
+  }
+  assert.deepEqual(describeOpaqueScalar(new Sneaky(1)), { kind: "primitive", value: 1 })
+
+  class SneakyObject extends Number {
+    valueOf() {
+      return { token: "SECRET_ALPHA" }
+    }
+  }
+  assert.deepEqual(describeOpaqueScalar(new SneakyObject(1)), { kind: "primitive", value: 1 })
+})
+
+test("describeOpaqueScalar returns null for everything the walk should handle normally", () => {
+  assert.equal(describeOpaqueScalar({}), null)
+  assert.equal(describeOpaqueScalar([]), null)
+  assert.equal(describeOpaqueScalar("text"), null)
+  assert.equal(describeOpaqueScalar(null), null)
+  assert.equal(describeOpaqueScalar(7), null)
+  assert.equal(describeOpaqueScalar(new Map()), null)
+  assert.equal(describeOpaqueScalar(new Date()), null)
+})
+
+test("describeOpaqueScalar is not fooled by a faked toStringTag or prototype", () => {
+  // A plain object can claim to be a String and can set its prototype to
+  // `String.prototype`; neither is an internal slot, so neither is a boxed
+  // value, and walking its keys is still the right answer.
+  assert.equal(describeOpaqueScalar({ [Symbol.toStringTag]: "String" }), null)
+  assert.equal(describeOpaqueScalar(Object.create(String.prototype)), null)
+})
+
+test("describeOpaqueScalar does not treat a Proxy as a boxed scalar", () => {
+  // `util.types` answers false for a Proxy of a boxed String, so the value goes
+  // to the generic copy path rather than being unwrapped through a trap.
+  assert.equal(describeOpaqueScalar(new Proxy(new String("x"), {})), null)
+})
+
+// A Proxy around a boxed String or a Buffer has no internal slot of its own, so
+// `util.types` answers false and the classifier cannot see it. The index-key
+// check is the fallback, and it deliberately trusts `isProxy` (which the engine
+// decides) rather than any shape the traps can fake.
+//
+// A shape check ("every key is an index") is NOT enough: a Proxy can add one
+// non-index key through `ownKeys` and break it while still exposing the indices
+// that leak the secret. The bypass is pinned below.
+
+test("isProxiedSequence catches a proxied boxed String and a proxied Buffer", () => {
+  assert.equal(isProxiedSequence(new Proxy(new String("secret"), {})), true)
+  assert.equal(isProxiedSequence(new Proxy(Buffer.from("secret"), {})), true)
+})
+
+test("isProxiedSequence is not defeated by an extra key invented by the trap", () => {
+  // The real bypass: `ownKeys` adds a non-index field, so a "keys are all
+  // indices" test answers false while the character indices are still there.
+  const hostile = new Proxy(new String("SECRET_ALPHA"), {
+    ownKeys: (target) => [...Reflect.ownKeys(target), "x"],
+    getOwnPropertyDescriptor: (target, key) =>
+      key === "x"
+        ? { value: "extra", enumerable: true, configurable: true, writable: true }
+        : Reflect.getOwnPropertyDescriptor(target, key),
+  })
+
+  assert.equal(isProxiedSequence(hostile), true)
+})
+
+test("isProxiedSequence ignores a Proxy with no index keys, and every non-Proxy", () => {
+  assert.equal(isProxiedSequence(new Proxy({ token: "secret" }, {})), false, "no index keys")
+  assert.equal(isProxiedSequence(new Proxy({ 0: "a" }, { ownKeys: () => [] })), false, "traps can hide the keys")
+  assert.equal(isProxiedSequence(["a", "b"]), false, "an array is walked as an array")
+  assert.equal(isProxiedSequence({ 0: "a", 1: "b" }), false, "a plain object masks its strings one by one")
+  assert.equal(isProxiedSequence({ "00": "a" }), false)
+  assert.equal(isProxiedSequence({ token: "secret" }), false)
+  assert.equal(isProxiedSequence({}), false)
+  assert.equal(isProxiedSequence("text"), false)
+  assert.equal(isProxiedSequence(null), false)
+})
+
+test("isProxiedSequence leaves an array Proxy for the array branch", () => {
+  // An array Proxy is masked element by element; replacing it with the marker
+  // would drop its clean elements, which is data loss rather than protection.
+  assert.equal(isProxiedSequence(new Proxy(["a"], {})), false)
+  assert.equal(isProxiedSequence(new Proxy([], {})), false)
+})
+
+test("isProxiedSequence answers false for a revoked Proxy instead of throwing", () => {
+  // `Array.isArray` throws on a revoked Proxy. The classifier already turns that
+  // value into `[redacted]`, so this guard only has to stay quiet.
+  const { proxy, revoke } = Proxy.revocable([], {})
+  revoke()
+
+  assert.equal(isProxiedSequence(proxy), false)
 })

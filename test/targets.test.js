@@ -3193,3 +3193,117 @@ function makePart(type) {
       return null
   }
 }
+
+// A boxed primitive or a byte container used to leak through *every* entry point
+// of the hook, not just the fail-closed walk: the walk copied it key by key, and
+// its keys are indices, so `{"0":"S","1":"E",…}` (or byte values) put the secret
+// back together on the wire. These tests check the serialized request, because
+// that is what the provider reads.
+
+/** Rebuild a string from every leaf of a value, the way a reader could. */
+function rebuild(node) {
+  if (typeof node === "string") return node
+  if (typeof node === "number") return String.fromCharCode(node)
+  if (Array.isArray(node)) return node.map(rebuild).join("")
+  if (node && typeof node === "object") return Object.keys(node).map((key) => rebuild(node[key])).join("")
+  return ""
+}
+
+function wireSecret(request) {
+  return rebuild(JSON.parse(JSON.stringify(request))).includes("SECRET_ALPHA")
+}
+
+test("a boxed String in any part or payload field never reaches the wire", () => {
+  const cases = [
+    ["text part", (request) => request.messages.push({ role: "user", content: [{ type: "text", text: new String("SECRET_ALPHA") }] })],
+    ["unknown part", (request) => request.messages.push({ role: "user", content: [{ type: "future", text: new String("SECRET_ALPHA") }] })],
+    ["tool-call input", (request) => request.messages.push({ role: "assistant", content: [{ type: "tool-call", name: "t", input: { v: new String("SECRET_ALPHA") } }] })],
+    ["tool-result value", (request) => request.messages.push({ role: "tool", content: [{ type: "tool-result", name: "t", result: { type: "json", value: new String("SECRET_ALPHA") } }] })],
+    ["system entry", (request) => request.system.push(new String("SECRET_ALPHA"))],
+    ["options", (request) => { request.options = { v: new String("SECRET_ALPHA") } }],
+    ["metadata", (request) => { request.metadata = { v: new String("SECRET_ALPHA") } }],
+    ["tools default", (request) => { request.tools = { t: { description: "d", input: { type: "object", properties: {}, default: new String("SECRET_ALPHA") } } } }],
+  ]
+
+  for (const [name, setup] of cases) {
+    const request = { sessionID: "s", model: "m", system: [], messages: [] }
+    setup(request)
+    redactRequest(request, makePatterns(), makeSession(), (source, base) => () => {})
+    assert.equal(wireSecret(request), false, `${name} leaked a boxed String`)
+  }
+})
+
+test("a byte container in any part or payload field is dropped, never copied", () => {
+  const bytes = () => Buffer.from("SECRET_ALPHA")
+  const cases = [
+    ["text part", (request) => request.messages.push({ role: "user", content: [{ type: "text", text: bytes() }] })],
+    ["unknown part", (request) => request.messages.push({ role: "user", content: [{ type: "future", text: bytes() }] })],
+    ["tool-call input", (request) => request.messages.push({ role: "assistant", content: [{ type: "tool-call", name: "t", input: { v: bytes() } }] })],
+    ["tool-result value", (request) => request.messages.push({ role: "tool", content: [{ type: "tool-result", name: "t", result: { type: "json", value: bytes() } }] })],
+    ["system entry", (request) => request.system.push(bytes())],
+    ["options", (request) => { request.options = { v: bytes() } }],
+    ["metadata", (request) => { request.metadata = { v: bytes() } }],
+    ["tools default", (request) => { request.tools = { t: { description: "d", input: { type: "object", properties: {}, default: bytes() } } } }],
+  ]
+
+  for (const [name, setup] of cases) {
+    const request = { sessionID: "s", model: "m", system: [], messages: [] }
+    setup(request)
+    redactRequest(request, makePatterns(), makeSession(), (source, base) => () => {})
+    assert.equal(wireSecret(request), false, `${name} leaked raw bytes`)
+  }
+})
+
+test("a Proxy around a boxed String or a Buffer does not leak by index splitting", () => {
+  const cases = [
+    ["text part, proxied boxed String", (request) => request.messages.push({ role: "user", content: [{ type: "text", text: new Proxy(new String("SECRET_ALPHA"), {}) }] })],
+    ["unknown part, proxied Buffer", (request) => request.messages.push({ role: "user", content: [{ type: "future", text: new Proxy(Buffer.from("SECRET_ALPHA"), {}) }] })],
+    ["tool-result value, proxied boxed String", (request) => request.messages.push({ role: "tool", content: [{ type: "tool-result", name: "t", result: { type: "json", value: new Proxy(new String("SECRET_ALPHA"), {}) } }] })],
+    ["options, proxied Buffer", (request) => { request.options = { v: new Proxy(Buffer.from("SECRET_ALPHA"), {}) } }],
+  ]
+
+  for (const [name, setup] of cases) {
+    const request = { sessionID: "s", model: "m", system: [], messages: [] }
+    setup(request)
+    redactRequest(request, makePatterns(), makeSession(), (source, base) => () => {})
+    assert.equal(wireSecret(request), false, `${name} leaked`)
+  }
+})
+
+test("a Proxy cannot smuggle a boxed secret past the walk by inventing an extra key", () => {
+  // This is the case that defeated a pure shape check: `ownKeys` adds a
+  // non-index field, so "all keys are indices" answers false while the character
+  // indices that leak the secret are still enumerable.
+  const hostile = (target) =>
+    new Proxy(target, {
+      ownKeys: (t) => [...Reflect.ownKeys(t), "x"],
+      getOwnPropertyDescriptor: (t, key) =>
+        key === "x"
+          ? { value: "extra", enumerable: true, configurable: true, writable: true }
+          : Reflect.getOwnPropertyDescriptor(t, key),
+    })
+
+  const cases = [
+    ["text part, proxied boxed String", (request) => request.messages.push({ role: "user", content: [{ type: "text", text: hostile(new String("SECRET_ALPHA")) }] })],
+    ["unknown part, proxied Buffer", (request) => request.messages.push({ role: "user", content: [{ type: "future", text: hostile(Buffer.from("SECRET_ALPHA")) }] })],
+    ["options, proxied boxed String", (request) => { request.options = { v: hostile(new String("SECRET_ALPHA")) } }],
+    ["tool-result value, proxied Buffer", (request) => request.messages.push({ role: "tool", content: [{ type: "tool-result", name: "t", result: { type: "json", value: hostile(Buffer.from("SECRET_ALPHA")) } }] })],
+  ]
+
+  for (const [name, setup] of cases) {
+    const request = { sessionID: "s", model: "m", system: [], messages: [] }
+    setup(request)
+    redactRequest(request, makePatterns(), makeSession(), (source, base) => () => {})
+    assert.equal(wireSecret(request), false, `${name} leaked`)
+  }
+})
+
+test("a revoked Proxy fails closed instead of aborting the request", () => {
+  const { proxy, revoke } = Proxy.revocable({ token: "SECRET_ALPHA" }, {})
+  revoke()
+
+  const request = { sessionID: "s", model: "m", system: [], messages: [], options: { v: proxy } }
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), (source, base) => () => {}))
+  assert.equal(wireSecret(request), false)
+})

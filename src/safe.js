@@ -8,6 +8,8 @@
  * answer instead of five slightly different ones.
  */
 
+import { types } from "node:util"
+
 import { copyArray, isProxy } from "./util.js"
 
 /**
@@ -16,7 +18,116 @@ import { copyArray, isProxy } from "./util.js"
  */
 export const MAX_DEPTH = 64
 
-/** True for a value `redactDeep` can walk in place: a plain object or an array. */
+/**
+ * Describe an object whose *identity is one scalar*, not a bag of fields.
+ *
+ * A boxed primitive (`new String("…")`) and a byte container (`Buffer`,
+ * `Uint8Array`, `DataView`, `ArrayBuffer`) are objects, but their enumerable
+ * properties are just character or byte **indices**. Walking them key by key is
+ * therefore both lossy and unsafe: `Object.keys(new String("secret"))` is
+ * `["0","1",…]`, so a key-by-key copy turns a secret into a row of individual
+ * characters that no text rule can ever match again, and the concatenation of
+ * those characters is the original secret. The same holds for a `Buffer`, whose
+ * bytes decode straight back to it.
+ *
+ * This is the one case where the right answer is to look at the scalar the
+ * object wraps instead of its properties, so the caller needs to know *which*
+ * kind it got:
+ *
+ *   { kind: "text", text }  a boxed `String`; `text` still has to be masked
+ *   { kind: "binary" }      bytes; there is no text form to mask, only a drop
+ *   { kind: "primitive", value }  a boxed number/boolean, already unwrapped
+ *   { kind: "drop" }        a symbol or bigint wrapper; no JSON form at all
+ *   null                    anything else, including an array
+ *
+ * `primitive` carries the value because unwrapping it is part of the same
+ * problem: an overridden `valueOf()` can return a string (or an object holding
+ * one), so the unwrap goes through the builtin and is type-checked here rather
+ * than left to the caller.
+ *
+ * Detected through internal slots (`util.types`), never through a prototype or
+ * a `Symbol.toStringTag`, both of which a plain object can fake. A `Proxy` cannot
+ * be inspected at all — `types` answers `false` for one — so it is left to the
+ * generic copy path; see the limitation noted in `AGENTS.md`.
+ */
+export function describeOpaqueScalar(value) {
+  if (!value || typeof value !== "object") return null
+  // `Array.isArray` throws on a revoked Proxy. That value cannot be inspected at
+  // all, so it fails closed like any other opaque object rather than aborting the
+  // whole request.
+  let isArray
+  try {
+    isArray = Array.isArray(value)
+  } catch {
+    return { kind: "binary" }
+  }
+  if (isArray) return null
+  // Byte containers first: a `Buffer` is also a `Uint8Array`, and neither
+  // `isBoxedPrimitive` nor a text pass applies to them.
+  if (ArrayBuffer.isView(value) || types.isAnyArrayBuffer(value)) return { kind: "binary" }
+  if (types.isStringObject(value)) {
+    // `isStringObject` proves the internal slot exists, so the builtin cannot
+    // throw here; calling it through `String.prototype` also ignores an
+    // overridden `valueOf` on a subclass and any `Symbol.toPrimitive` trap.
+    return { kind: "text", text: String.prototype.valueOf.call(value) }
+  }
+  if (types.isNumberObject(value)) return { kind: "primitive", value: Number.prototype.valueOf.call(value) }
+  if (types.isBooleanObject(value)) return { kind: "primitive", value: Boolean.prototype.valueOf.call(value) }
+  // A symbol wrapper serializes to nothing and a bigint wrapper makes
+  // `JSON.stringify` throw. Neither has a JSON form to preserve, so both are
+  // dropped rather than unwrapped: returning the bigint itself would move the
+  // failure from "the value disappears" to "the whole request cannot serialize",
+  // which is the outage this walk exists to avoid.
+  if (types.isSymbolObject(value) || types.isBigIntObject(value)) return { kind: "drop" }
+  return null
+}
+
+/**
+ * True when a **Proxy** carries index keys, which means its target is probably a
+ * boxed `String` or a byte container and walking it key by key would split a
+ * secret into single characters or bytes.
+ *
+ * Every other property of a Proxy can be faked, so this deliberately trusts only
+ * the one fact that cannot: `util.types.isProxy` is decided by the engine and is
+ * true no matter what the traps answer. The prototype can be lied about, `length`
+ * can be lied about, and `ownKeys` can invent an extra field to break a
+ * "keys are all indices" check — so the test is not "is this a sequence", it is
+ * "is this a Proxy that has any index key at all". A Proxy over an ordinary
+ * config object has no index keys and is walked normally; a Proxy over a secret
+ * has index keys and fails closed.
+ *
+ * A plain (non-Proxy) object with numeric keys is *not* affected: its values are
+ * real strings that `redactText` masks individually, which is why the sequence
+ * checks above can stay identity-based.
+ */
+export function isProxiedSequence(value) {
+  if (!value || typeof value !== "object") return false
+  if (!isProxy(value)) return false
+  // An array Proxy is walked by the array branch, which masks its elements one by
+  // one; replacing it with the marker would drop clean data. `Array.isArray` sees
+  // through a Proxy, and a revoked one throws — that case is already handled as
+  // an opaque value, so answering `false` here is safe.
+  try {
+    if (Array.isArray(value)) return false
+  } catch {
+    return false
+  }
+  let keys
+  try {
+    keys = Object.keys(value)
+  } catch {
+    // Uninspectable through a trap: nothing to walk, so nothing to leak.
+    return false
+  }
+  for (const key of keys) {
+    // Canonical decimals only: `"00"`, `"-1"` and `"1.5"` are ordinary names.
+    if (String(Number(key)) === key && Number(key) >= 0) return true
+  }
+  return false
+}
+
+/**
+ * True for a value `redactDeep` can walk in place: a plain object or an array. */
 export function isPlainContainer(value) {
   if (Array.isArray(value)) return true
   if (!value || typeof value !== "object") return false

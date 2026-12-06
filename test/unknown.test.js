@@ -277,3 +277,111 @@ test("toTracker builds a tracker that reports the base path", () => {
   assert.equal(seen[0].field, "messages[0].result")
   assert.equal(seen[0].category, "INN")
 })
+
+// The walk copies objects key by key, and a boxed primitive or a byte container
+// has *indices* as keys. A key-by-key copy therefore turned a secret into a row
+// of single characters (or bytes); concatenating them restored it, so the value
+// reached the provider unmasked. Every assertion below serializes the result and
+// looks for the secret, because that is exactly what the provider would read.
+
+/** Rebuild a string from every leaf of a value, the way a reader could. */
+function rebuild(node) {
+  if (typeof node === "string") return node
+  if (typeof node === "number") return String.fromCharCode(node)
+  if (Array.isArray(node)) return node.map(rebuild).join("")
+  if (node && typeof node === "object") return Object.keys(node).map((key) => rebuild(node[key])).join("")
+  return ""
+}
+
+test("redactValue masks a boxed String instead of splitting it into characters", () => {
+  const patterns = makePatterns()
+  const session = makeSession()
+
+  const result = redactValue(new String("SECRET_ALPHA"), patterns, session, () => {})
+
+  assert.match(result, PLACEHOLDER)
+  assert.equal(rebuild(JSON.parse(JSON.stringify(result))).includes("SECRET_ALPHA"), false)
+})
+
+test("redactValue masks a boxed String nested inside a plain object", () => {
+  const patterns = makePatterns()
+  const session = makeSession()
+
+  const result = redactValue({ a: { b: new String("SECRET_ALPHA") } }, patterns, session, () => {})
+
+  assert.match(result.a.b, PLACEHOLDER)
+})
+
+test("redactValue drops a byte container instead of copying its bytes", () => {
+  const patterns = makePatterns()
+  const session = makeSession()
+
+  for (const bytes of [Buffer.from("SECRET_ALPHA"), new Uint8Array(Buffer.from("SECRET_ALPHA"))]) {
+    const result = redactValue(bytes, patterns, session, () => {})
+    assert.equal(result, "[redacted]")
+    assert.equal(rebuild(JSON.parse(JSON.stringify(result))).includes("SECRET_ALPHA"), false)
+  }
+})
+
+test("redactValue drops a byte container nested in an object or an array", () => {
+  const patterns = makePatterns()
+  const session = makeSession()
+
+  const object = redactValue({ data: Buffer.from("SECRET_ALPHA") }, patterns, session, () => {})
+  assert.equal(object.data, "[redacted]")
+
+  const array = redactValue([Buffer.from("SECRET_ALPHA")], patterns, session, () => {})
+  assert.equal(array[0], "[redacted]")
+})
+
+test("redactValue unwraps a boxed number or boolean, which carry no text", () => {
+  const patterns = makePatterns()
+  const session = makeSession()
+
+  assert.equal(redactValue(new Number(12345), patterns, session, () => {}), 12345)
+  assert.equal(redactValue(new Boolean(true), patterns, session, () => {}), true)
+})
+
+test("redactValue leaves a clean boxed String as its text", () => {
+  const patterns = makePatterns()
+  const session = makeSession()
+
+  assert.equal(redactValue(new String("just text"), patterns, session, () => {}), "just text")
+})
+
+test("redactValue drops a symbol or bigint wrapper instead of making the request unserializable", () => {
+  const patterns = makePatterns()
+  const session = makeSession()
+
+  // A bigint wrapper makes `JSON.stringify` throw, so returning it (or its
+  // primitive) would turn "this value disappears" into "the request cannot be
+  // sent". Dropping it keeps the rest of the payload serializable.
+  assert.equal(redactValue(Object(10n), patterns, session, () => {}), undefined)
+  assert.equal(redactValue(Object(Symbol("x")), patterns, session, () => {}), undefined)
+  assert.doesNotThrow(() => JSON.stringify({ v: redactValue(Object(10n), patterns, session, () => {}) }))
+})
+
+test("redactValue unwraps a boxed number through the builtin, ignoring an overridden valueOf", () => {
+  const patterns = makePatterns()
+  const session = makeSession()
+  class Sneaky extends Number {
+    valueOf() {
+      return "SECRET_ALPHA"
+    }
+  }
+
+  const result = redactValue(new Sneaky(7), patterns, session, () => {})
+
+  assert.equal(result, 7)
+  assert.equal(JSON.stringify(result).includes("SECRET_ALPHA"), false)
+})
+
+test("redactValue masks a Proxy over an array element by element, not as [redacted]", () => {
+  const patterns = makePatterns()
+  const session = makeSession()
+
+  const result = redactValue(new Proxy(["SECRET_ALPHA", "clean"], {}), patterns, session, () => {})
+
+  assert.match(result[0], PLACEHOLDER, "the element is masked")
+  assert.equal(result[1], "clean", "the clean element survives")
+})

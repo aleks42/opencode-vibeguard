@@ -16,7 +16,7 @@
 
 import { redactText } from "./engine.js"
 import { maskKeys, redactDeep, isJsonDataValueKey, isSchemaStructureValue } from "./deep.js"
-import { MAX_DEPTH, containsNonPlain, isCallable } from "./safe.js"
+import { MAX_DEPTH, containsNonPlain, describeOpaqueScalar, isCallable, isProxiedSequence } from "./safe.js"
 
 /**
  * Two callback shapes coexist here and are NOT interchangeable:
@@ -133,22 +133,55 @@ const REDACTED_MARKER = "[redacted]"
  * (e.g. a Proxy whose `ownKeys` throws) yield `REDACTED_MARKER` — never the
  * original — so the fail-closed guarantee holds for hostile inputs too.
  */
-export function maskUnknownValue(value, patterns, session, tracker, path, cache, depth, root, ignore, preserveKeys = false) {
-  if (typeof value === "string") {
-    const matched = []
-    const masked = redactText(value, patterns, session, (m) => matched.push(m)).text
-    if (masked !== value) {
-      // `tracker` reports per call site; a caller may pass one that returns a
-      // no-op collector, so invoke it only when it exists.
-      const collector = typeof tracker === "function" ? tracker("unknown", { at: path }) : undefined
-      if (typeof collector === "function") for (const m of matched) collector(m)
-    }
-    return masked
+/**
+ * Mask one already-extracted scalar string and report what was replaced.
+ *
+ * Shared by the plain-string branch and the boxed-`String` branch: the text is
+ * the same, only where it came from differs. `tracker` reports per call site, a
+ * caller may pass one that returns a no-op collector, so it is invoked only when
+ * it exists.
+ */
+function maskScalarText(value, patterns, session, tracker, path) {
+  const matched = []
+  const masked = redactText(value, patterns, session, (m) => matched.push(m)).text
+  if (masked !== value) {
+    const collector = typeof tracker === "function" ? tracker("unknown", { at: path }) : undefined
+    if (typeof collector === "function") for (const m of matched) collector(m)
   }
+  return masked
+}
+
+export function maskUnknownValue(value, patterns, session, tracker, path, cache, depth, root, ignore, preserveKeys = false) {
+  if (typeof value === "string") return maskScalarText(value, patterns, session, tracker, path)
   if (!value || typeof value !== "object") return value
   // Bound recursion: real requests are shallow; deeper content is dropped rather
   // than passed through unmasked.
   if (depth > MAX_DEPTH) return REDACTED_MARKER
+
+  // A boxed primitive or a byte container has no fields worth walking: its
+  // enumerable keys are just indices, so a key-by-key copy would split a secret
+  // into characters (or bytes) and put it back together on the wire. Handle the
+  // wrapped scalar instead — see `describeOpaqueScalar`.
+  const opaque = describeOpaqueScalar(value)
+  if (opaque) {
+    if (opaque.kind === "text") return maskScalarText(opaque.text, patterns, session, tracker, path)
+    if (opaque.kind === "binary") {
+      // Bytes cannot be masked in place without destroying them and cannot be
+      // proven clean either, so the value is dropped rather than sent.
+      return REDACTED_MARKER
+    }
+    // `drop`: a symbol or bigint wrapper, which has no JSON form worth keeping.
+    if (opaque.kind === "drop") return undefined
+    // `primitive`: the classifier already unwrapped it through the builtin, so an
+    // overridden `valueOf` cannot substitute a string here.
+    return opaque.value
+  }
+  // A Proxy around a boxed String or a Buffer is invisible to `util.types` (no
+  // internal slot of its own), so it reaches the key-by-key walk and would be
+  // split into character/byte indices. `isProxy` cannot be faked and the traps
+  // cannot hide the index keys, so this is the dependable check.
+  if (isProxiedSequence(value)) return REDACTED_MARKER
+
   const cached = cache.get(value)
   if (cached !== undefined) return cached
 
