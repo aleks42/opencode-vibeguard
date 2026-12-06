@@ -339,30 +339,6 @@ export function ipv6(input) {
   return hasDouble ? parts.length <= 7 : parts.length === 8
 }
 
-/** Validator set for tests and future iterations. */
-export const validators = {
-  snils,
-  inn10,
-  inn12,
-  mod97,
-  cpf,
-  cnpj,
-  ogrn13,
-  ogrnip15,
-  pesel,
-  verhoeff,
-  usSsn,
-  kpp,
-  intlPhone,
-  nationalPhone,
-  luhn,
-  cardIin,
-  card,
-  imei,
-  ipv4,
-  ipv6,
-}
-
 /**
  * Label gate builders for context-aware rules. Latin labels get word boundaries
  * so `INN` does not match inside e.g. `beginning`; native (Cyrillic) labels are

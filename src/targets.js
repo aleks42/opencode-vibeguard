@@ -36,17 +36,35 @@ const SKIP_PART_TYPES = new Set(["effort"])
  */
 const MAX_DEPTH = 64
 
-/** Wrap a match collector so every match is reported with a field path. */
-function collect(onMatch, field) {
+/**
+ * Two callback shapes coexist here and are NOT interchangeable:
+ *
+ *   tracker   = (source, base) => collector   built by `src/index.js`, passed
+ *                                             into `redactRequest`
+ *   collector = (match) => void               expected by `redactText`,
+ *                                             `redactDeep` and `maskKeys`
+ *
+ * Mixing them fails silently: a collector handed to a walk that expects a
+ * tracker is *returned* by `tracker(source, base)` and then discarded, so the
+ * value is masked but the match never reaches the log. That was a real defect
+ * (see `test/match-collector.test.js`), so the conversions below are the only
+ * places an adapter is allowed.
+ */
+
+/** Wrap a collector so every match is reported with a field path. */
+function withField(onMatch, field) {
   if (typeof onMatch !== "function") return undefined
   return (match) => onMatch({ ...match, field })
 }
 
 /**
- * Collector for the fail-closed walk, which reports the field path per match
- * (via `at`) rather than per call site.
+ * Turn a collector into a tracker for the fail-closed walk, which asks for the
+ * field path per match (`base.at`) instead of per call site.
+ *
+ * Never wrap a value that already is a tracker: the walk would treat the
+ * collector it returns as the collector to call, and drop the match.
  */
-function collectUnknown(onMatch) {
+function toTracker(onMatch) {
   if (typeof onMatch !== "function") return undefined
   return (source, base) => (match) => onMatch({ ...match, field: base?.at })
 }
@@ -243,7 +261,7 @@ function containsNonPlain(value, seen = new Set(), depth = 0) {
 function redactValue(value, patterns, session, onMatch, pathPrefix, ignore, preserveKeys = false) {
   if (typeof value === "string") {
     if (!value) return value
-    return redactText(value, patterns, session, collect(onMatch, pathPrefix)).text
+    return redactText(value, patterns, session, withField(onMatch, pathPrefix)).text
   }
   if (isCallable(value)) {
     // A plain function disappears from JSON, but one carrying its own `toJSON`
@@ -262,7 +280,7 @@ function redactValue(value, patterns, session, onMatch, pathPrefix, ignore, pres
       value,
       patterns,
       session,
-      collectUnknown(onMatch),
+      toTracker(onMatch),
       pathPrefix,
       new Map(),
       0,
@@ -319,19 +337,19 @@ function assignField(object, key, value) {
  * Returns the entry to use: the original when it could be masked in place, a
  * fresh masked copy when it could not (a frozen or hostile object).
  */
-function redactEntry(entry, patterns, session, track, at) {
+function redactEntry(entry, patterns, session, tracker, at) {
   if (typeof entry === "string") {
-    return entry ? redactText(entry, patterns, session, track("unknown", { at })).text : entry
+    return entry ? redactText(entry, patterns, session, tracker("unknown", { at })).text : entry
   }
   if (isCallable(entry)) return null
   if (!entry || typeof entry !== "object") return entry
   try {
-    return redactPart(entry, patterns, session, track, at)
+    return redactPart(entry, patterns, session, tracker, at)
   } catch {
     // A frozen part (Immer freezes the whole state) rejects the in-place writes,
     // so fall back to a masked copy. This is why a deeply frozen part no longer
     // leaks: the copy path never writes into the original.
-    return redactUnknownPart(entry, patterns, session, track, at)
+    return redactUnknownPart(entry, patterns, session, tracker, at)
   }
 }
 
@@ -345,14 +363,14 @@ function redactEntry(entry, patterns, session, track, at) {
  *
  * Returns the value callers should use.
  */
-function redactSystemValue(system, patterns, session, track) {
+function redactSystemValue(system, patterns, session, tracker) {
   if (system === undefined || system === null) return system
-  if (Array.isArray(system)) return redactSystem(system, patterns, session, track)
+  if (Array.isArray(system)) return redactSystem(system, patterns, session, tracker)
   if (typeof system === "string") {
-    return system ? redactText(system, patterns, session, track("system", { at: "system" })).text : system
+    return system ? redactText(system, patterns, session, tracker("system", { at: "system" })).text : system
   }
   if (typeof system !== "object") return system
-  return maskUnknownValue(system, patterns, session, collectUnknown(track), "system", new Map(), 0, false)
+  return maskUnknownValue(system, patterns, session, tracker, "system", new Map(), 0, false)
 }
 
 /**
@@ -362,7 +380,7 @@ function redactSystemValue(system, patterns, session, track) {
  * mutable copy on the first write that needs one; entries that are frozen parts
  * are replaced by masked copies, so nothing is lost.
  */
-function redactSystem(system, patterns, session, track) {
+function redactSystem(system, patterns, session, tracker) {
   if (!Array.isArray(system)) return system
   let list = system
   for (let i = 0; i < system.length; i++) {
@@ -373,7 +391,7 @@ function redactSystem(system, patterns, session, track) {
     } catch {
       continue
     }
-    const masked = redactEntry(part, patterns, session, track, at)
+    const masked = redactEntry(part, patterns, session, tracker, at)
     list = assignIndex(list, i, masked)
   }
   return list
@@ -390,13 +408,13 @@ function redactSystem(system, patterns, session, track) {
  */
 function redactToolResult(result, patterns, session, onMatch, pathPrefix) {
   if (typeof result === "string") {
-    return result ? redactText(result, patterns, session, collect(onMatch, pathPrefix)).text : result
+    return result ? redactText(result, patterns, session, withField(onMatch, pathPrefix)).text : result
   }
   if (isCallable(result)) return null
   if (!result || typeof result !== "object") return result
   // `toJSON` bypasses the walk at serialization time.
   if (hasToJSON(result)) {
-    return maskUnknownValue(result, patterns, session, collectUnknown(onMatch), pathPrefix, new Map(), 0, false)
+    return maskUnknownValue(result, patterns, session, toTracker(onMatch), pathPrefix, new Map(), 0, false)
   }
   const value = result.value
 
@@ -410,7 +428,7 @@ function redactToolResult(result, patterns, session, onMatch, pathPrefix) {
       if (!entry || typeof entry !== "object") {
         // A bare string entry is malformed but still carries text.
         if (typeof entry === "string" && entry) {
-          value[i] = redactText(entry, patterns, session, collect(onMatch, `${pathPrefix}[${i}]`)).text
+          value[i] = redactText(entry, patterns, session, withField(onMatch, `${pathPrefix}[${i}]`)).text
         }
         continue
       }
@@ -423,7 +441,7 @@ function redactToolResult(result, patterns, session, onMatch, pathPrefix) {
         const item = entry[key]
         if (typeof item === "string" && item) {
           if (key === "type") continue
-          entry[key] = redactText(item, patterns, session, collect(onMatch, `${pathPrefix}[${i}].${key}`)).text
+          entry[key] = redactText(item, patterns, session, withField(onMatch, `${pathPrefix}[${i}].${key}`)).text
         } else if (isCallable(item)) {
           entry[key] = null
         } else if (item && typeof item === "object") {
@@ -437,7 +455,7 @@ function redactToolResult(result, patterns, session, onMatch, pathPrefix) {
         entry,
         patterns,
         session,
-        (field) => collect(onMatch, field),
+        (field) => withField(onMatch, field),
         `${pathPrefix}[${i}]`,
         (key) => CONTENT_ENTRY_KEYS.has(key),
       )
@@ -453,7 +471,7 @@ function redactToolResult(result, patterns, session, onMatch, pathPrefix) {
   }
 
   // Unknown or malformed shape: mask the whole thing rather than guess.
-  return maskUnknownValue(result, patterns, session, collectUnknown(onMatch), pathPrefix, new Map(), 0, false)
+  return maskUnknownValue(result, patterns, session, toTracker(onMatch), pathPrefix, new Map(), 0, false)
 }
 
 /**
@@ -469,14 +487,14 @@ function redactResultExtras(result, patterns, session, onMatch, pathPrefix) {
     if (key === "type" || key === "value") continue
     const item = result[key]
     if (typeof item === "string" && item) {
-      result[key] = redactText(item, patterns, session, collect(onMatch, `${pathPrefix}.${key}`)).text
+      result[key] = redactText(item, patterns, session, withField(onMatch, `${pathPrefix}.${key}`)).text
     } else if (isCallable(item)) {
       result[key] = null
     } else if (item && typeof item === "object") {
       result[key] = redactValue(item, patterns, session, onMatch, `${pathPrefix}.${key}`)
     }
   }
-  return maskKeys(result, patterns, session, (field) => collect(onMatch, field), pathPrefix, (key) => RESULT_SHAPE_KEYS.has(key))
+  return maskKeys(result, patterns, session, (field) => withField(onMatch, field), pathPrefix, (key) => RESULT_SHAPE_KEYS.has(key))
 }
 
 /** `content` result entry fields that carry structure, not payload. */
@@ -530,15 +548,14 @@ const REDACTED_MARKER = "[redacted]"
  * (e.g. a Proxy whose `ownKeys` throws) yield `REDACTED_MARKER` — never the
  * original — so the fail-closed guarantee holds for hostile inputs too.
  */
-function maskUnknownValue(value, patterns, session, track, path, cache, depth, root, ignore, preserveKeys = false) {
+function maskUnknownValue(value, patterns, session, tracker, path, cache, depth, root, ignore, preserveKeys = false) {
   if (typeof value === "string") {
     const matched = []
     const masked = redactText(value, patterns, session, (m) => matched.push(m)).text
     if (masked !== value) {
-      // `track` is a factory; a caller may pass one that returns nothing (the
-      // no-op used by tests), so the collector is invoked only when it exists —
-      // every other call site already guards its callback the same way.
-      const collector = track("unknown", { at: path })
+      // `tracker` reports per call site; a caller may pass one that returns a
+      // no-op collector, so invoke it only when it exists.
+      const collector = typeof tracker === "function" ? tracker("unknown", { at: path }) : undefined
       if (typeof collector === "function") for (const m of matched) collector(m)
     }
     return masked
@@ -568,7 +585,7 @@ function maskUnknownValue(value, patterns, session, track, path, cache, depth, r
         out[i] = null
         continue
       }
-      out[i] = maskUnknownValue(item, patterns, session, track, `${path}[${i}]`, cache, depth + 1, false, ignore, preserveKeys)
+      out[i] = maskUnknownValue(item, patterns, session, tracker, `${path}[${i}]`, cache, depth + 1, false, ignore, preserveKeys)
     }
     return out
   }
@@ -617,7 +634,7 @@ function maskUnknownValue(value, patterns, session, track, path, cache, depth, r
               item,
               patterns,
               session,
-              track,
+              tracker,
               `${path}.${key}`,
               cache,
               depth + 1,
@@ -631,7 +648,7 @@ function maskUnknownValue(value, patterns, session, track, path, cache, depth, r
       item,
       patterns,
       session,
-      track,
+      tracker,
       `${path}.${key}`,
       cache,
       depth + 1,
@@ -649,7 +666,7 @@ function maskUnknownValue(value, patterns, session, track, path, cache, depth, r
     out,
     patterns,
     session,
-    (field) => track("unknown", { at: field }),
+    (field) => tracker("unknown", { at: field }),
     path,
     (key, item) =>
       (typeof ignore === "function" && ignore(value, key, item)) ||
@@ -661,8 +678,8 @@ function maskUnknownValue(value, patterns, session, track, path, cache, depth, r
  * Fail-closed masking for a `ContentPart` type this plugin does not know.
  * Returns a masked copy (the caller replaces the original part with it).
  */
-function redactUnknownPart(part, patterns, session, track, at) {
-  return maskUnknownValue(part, patterns, session, track, at, new Map(), 0, true)
+function redactUnknownPart(part, patterns, session, tracker, at) {
+  return maskUnknownValue(part, patterns, session, tracker, at, new Map(), 0, true)
 }
 
 /**
@@ -682,7 +699,7 @@ function redactUnknownPart(part, patterns, session, track, at) {
  * fields are collected into a copy and returned; the caller writes it back one
  * level up. Never throws, so a frozen part keeps the rest of the request masked.
  */
-function redactRemainingFields(part, handled, patterns, session, track, at) {
+function redactRemainingFields(part, handled, patterns, session, tracker, at) {
   let out = part
   const write = (key, value) => {
     out = assignField(out, key, value)
@@ -701,10 +718,10 @@ function redactRemainingFields(part, handled, patterns, session, track, at) {
     if (IDENTIFIER_KEYS.has(key) && (item === null || typeof item !== "object")) continue
     if (typeof item === "string") {
       if (!item) continue
-      const masked = redactText(item, patterns, session, track("unknown", { at: `${at}.${key}` })).text
+      const masked = redactText(item, patterns, session, tracker("unknown", { at: `${at}.${key}` })).text
       if (masked !== item) write(key, masked)
     } else if (item && typeof item === "object") {
-      const masked = redactValue(item, patterns, session, track, `${at}.${key}`)
+      const masked = redactValue(item, patterns, session, tracker("unknown", { at: `${at}.${key}` }), `${at}.${key}`)
       if (masked !== item) write(key, masked)
     }
   }
@@ -717,7 +734,7 @@ function redactRemainingFields(part, handled, patterns, session, track, at) {
     out,
     patterns,
     session,
-    (field) => track("unknown", { at: field }),
+    (field) => tracker("unknown", { at: field }),
     at,
     (key, item) =>
       handled.has(key) ||
@@ -731,11 +748,11 @@ function redactRemainingFields(part, handled, patterns, session, track, at) {
  * payload) a container. A non-string value is still content, so it must be
  * walked instead of skipped.
  */
-function redactTextField(part, key, type, patterns, session, track, at) {
+function redactTextField(part, key, type, patterns, session, tracker, at) {
   const value = part[key]
   if (typeof value === "string") {
     if (!value) return
-    const masked = redactText(value, patterns, session, track(type, { at })).text
+    const masked = redactText(value, patterns, session, tracker(type, { at })).text
     // Assign only on a real change: a no-op write would throw on a frozen part
     // and force a needless copy.
     if (masked !== value) part[key] = masked
@@ -746,7 +763,7 @@ function redactTextField(part, key, type, patterns, session, track, at) {
     return
   }
   if (value && typeof value === "object") {
-    const masked = redactValue(value, patterns, session, track, `${at}.${key}`)
+    const masked = redactValue(value, patterns, session, tracker(type, { at: `${at}.${key}` }), `${at}.${key}`)
     if (masked !== value) part[key] = masked
   }
 }
@@ -842,12 +859,12 @@ const MEDIA_ASSET_UNMASKABLE = Symbol("vibeguard.mediaUnmaskable")
  * such an instance rejects a write that was actually needed, the secret is still
  * there and the caller has to fail closed.
  */
-function redactMediaShape(node, keep, nested, patterns, session, track, at) {
+function redactMediaShape(node, keep, nested, patterns, session, tracker, at) {
   if (!node || typeof node !== "object") return { value: node, blocked: false }
   if (isProxy(node)) {
     // A Proxy can hand back a fresh value on every read, so an in-place mask is
     // not durable. It is never a real asset, so masking a copy is fine.
-    return { value: redactValue(node, patterns, session, track("media", { at }), at), blocked: false }
+    return { value: redactValue(node, patterns, session, tracker("media", { at }), at), blocked: false }
   }
 
   const plain = isPlainContainer(node)
@@ -900,15 +917,15 @@ function redactMediaShape(node, keep, nested, patterns, session, track, at) {
     const childKeep = nested ? nested.get(key) : undefined
     let masked = item
     if (childKeep && item && typeof item === "object" && !isCallable(item)) {
-      const child = redactMediaShape(item, childKeep, null, patterns, session, track, `${at}.${key}`)
+      const child = redactMediaShape(item, childKeep, null, patterns, session, tracker, `${at}.${key}`)
       if (child.blocked) blocked = true
       masked = child.value
     } else if (isCallable(item)) {
       masked = null
     } else if (typeof item === "string" && item) {
-      masked = redactText(item, patterns, session, track("media", { at: `${at}.${key}` })).text
+      masked = redactText(item, patterns, session, tracker("media", { at: `${at}.${key}` })).text
     } else if (item && typeof item === "object") {
-      masked = redactValue(item, patterns, session, track("media", { at: `${at}.${key}` }), `${at}.${key}`)
+      masked = redactValue(item, patterns, session, tracker("media", { at: `${at}.${key}` }), `${at}.${key}`)
     }
     if (masked !== item) assign(key, masked)
   }
@@ -922,7 +939,7 @@ function redactMediaShape(node, keep, nested, patterns, session, track, at) {
       out,
       patterns,
       session,
-      (field) => track("media", { at: field }),
+      (field) => tracker("media", { at: field }),
       at,
       (key) => keep.has(key) || (nested ? nested.has(key) : false),
     )
@@ -1070,7 +1087,7 @@ function valueCarriesSecret(value, patterns, session, depth) {
  * Returns the asset to install (the original, or a masked copy for a plain
  * container that rejected a write), or `MEDIA_ASSET_UNMASKABLE`.
  */
-function redactMediaAsset(asset, patterns, session, track, at) {
+function redactMediaAsset(asset, patterns, session, tracker, at) {
   if (!asset || typeof asset !== "object") return asset
   const serialized = !isPlainContainer(asset) && hasToJSON(asset)
   const { value, blocked } = redactMediaShape(
@@ -1079,7 +1096,7 @@ function redactMediaAsset(asset, patterns, session, track, at) {
     MEDIA_ASSET_NESTED,
     patterns,
     session,
-    track,
+    tracker,
     at,
   )
   if (blocked && !serialized) return MEDIA_ASSET_UNMASKABLE
@@ -1140,7 +1157,7 @@ function tryRead(object, key) {
  * the unknown-part rebuild (which would destroy the class and break the
  * attachment). A throwing getter on a field is skipped, not allowed to escape.
  */
-function redactMediaPart(part, patterns, session, track, at) {
+function redactMediaPart(part, patterns, session, tracker, at) {
   let out = part
 
   const filename = tryRead(part, "filename")
@@ -1150,11 +1167,11 @@ function redactMediaPart(part, patterns, session, track, at) {
       out = assignField(out, "filename", null)
     } else if (typeof value === "string") {
       if (value) {
-        const masked = redactText(value, patterns, session, track("media", { at })).text
+        const masked = redactText(value, patterns, session, tracker("media", { at })).text
         if (masked !== value) out = assignField(out, "filename", masked)
       }
     } else if (value && typeof value === "object") {
-      const masked = redactValue(value, patterns, session, track("media", { at: `${at}.filename` }), `${at}.filename`)
+      const masked = redactValue(value, patterns, session, tracker("media", { at: `${at}.filename` }), `${at}.filename`)
       if (masked !== value) out = assignField(out, "filename", masked)
     }
   }
@@ -1166,13 +1183,13 @@ function redactMediaPart(part, patterns, session, track, at) {
       out = assignField(out, "media", null)
     } else if (typeof value === "string" && value) {
       // A valid asset is never a string, so this is malformed payload.
-      out = assignField(out, "media", redactText(value, patterns, session, track("media", { at })).text)
+      out = assignField(out, "media", redactText(value, patterns, session, tracker("media", { at })).text)
     } else if (value && typeof value === "object") {
       // The asset's functional leaves stay verbatim; every other field is masked
       // (see `redactMediaAsset`). A plain-object asset can come back as a copy
       // (a rename or a rejected write), and that copy must be installed —
       // discarding it is exactly the leak the copy was meant to close.
-      const masked = redactMediaAsset(value, patterns, session, track, `${at}.media`)
+      const masked = redactMediaAsset(value, patterns, session, tracker, `${at}.media`)
       if (masked === MEDIA_ASSET_UNMASKABLE) {
         // A class instance that rejected a needed write cannot be rewritten
         // without losing the private fields it runs on, and sending it as-is
@@ -1186,55 +1203,55 @@ function redactMediaPart(part, patterns, session, track, at) {
     }
   }
 
-  return redactRemainingFields(out, HANDLED_BY_MEDIA, patterns, session, track, at)
+  return redactRemainingFields(out, HANDLED_BY_MEDIA, patterns, session, tracker, at)
 }
 
 /** Redact one `ContentPart` in place. Returns the (possibly replaced) part. */
-function redactPart(part, patterns, session, track, at) {
+function redactPart(part, patterns, session, tracker, at) {
   if (!part || typeof part !== "object") return part
 
   // A custom `toJSON` would re-emit whatever it likes (including the original
   // secret) when the request is serialized, so such a part is rebuilt as a
   // masked copy, which never carries callables.
-  if (hasToJSON(part)) return redactUnknownPart(part, patterns, session, track, at)
+  if (hasToJSON(part)) return redactUnknownPart(part, patterns, session, tracker, at)
 
   switch (part.type) {
     case "text":
     case "reasoning":
-      redactTextField(part, "text", part.type, patterns, session, track, at)
-      return redactRemainingFields(part, HANDLED_BY_TEXT_BRANCH, patterns, session, track, at)
+      redactTextField(part, "text", part.type, patterns, session, tracker, at)
+      return redactRemainingFields(part, HANDLED_BY_TEXT_BRANCH, patterns, session, tracker, at)
 
     // Provider context checkpoint: replayed into later requests, so it can carry
     // values that were plaintext when the summary was produced.
     case "compaction":
-      redactTextField(part, "text", "compaction", patterns, session, track, at)
-      return redactRemainingFields(part, HANDLED_BY_TEXT_BRANCH, patterns, session, track, at)
+      redactTextField(part, "text", "compaction", patterns, session, tracker, at)
+      return redactRemainingFields(part, HANDLED_BY_TEXT_BRANCH, patterns, session, tracker, at)
 
     // Tool call args as the model asked them. The real values were restored
     // locally before execution, so they must be masked again on every request.
     case "tool-call": {
       const base = { at, tool: part.name }
-      part.input = redactValue(part.input, patterns, session, track("tool-call", base), `${at}.input`)
-      return redactRemainingFields(part, HANDLED_BY_TOOL_CALL, patterns, session, track, at)
+      part.input = redactValue(part.input, patterns, session, tracker("tool-call", base), `${at}.input`)
+      return redactRemainingFields(part, HANDLED_BY_TOOL_CALL, patterns, session, tracker, at)
     }
 
     case "tool-result": {
       const base = { at, tool: part.name }
-      part.result = redactToolResult(part.result, patterns, session, track("tool-result", base), `${at}.result.value`)
-      return redactRemainingFields(part, HANDLED_BY_TOOL_RESULT, patterns, session, track, at)
+      part.result = redactToolResult(part.result, patterns, session, tracker("tool-result", base), `${at}.result.value`)
+      return redactRemainingFields(part, HANDLED_BY_TOOL_RESULT, patterns, session, tracker, at)
     }
 
     // `media`: the label is masked and the asset keeps its functional core while
     // every unknown field is masked (see `redactMediaPart`).
     case "media":
-      return redactMediaPart(part, patterns, session, track, at)
+      return redactMediaPart(part, patterns, session, tracker, at)
 
     // `effort` (enum) holds no free-form text and is skipped deliberately. Any
     // other type is unknown to this plugin, so we fail closed and replace the
     // part with a masked copy.
     default: {
       if (typeof part.type === "string" && SKIP_PART_TYPES.has(part.type)) return part
-      return redactUnknownPart(part, patterns, session, track, at)
+      return redactUnknownPart(part, patterns, session, tracker, at)
     }
   }
 }
@@ -1248,10 +1265,10 @@ function redactPart(part, patterns, session, track, at) {
  * handling the array form would send every plain message verbatim, so each shape
  * is masked. Returns the content callers should use.
  */
-function redactMessageContent(content, patterns, session, track, at) {
+function redactMessageContent(content, patterns, session, tracker, at) {
   if (typeof content === "string") {
     if (!content) return content
-    return redactText(content, patterns, session, track("message", { at: `${at}.content` })).text
+    return redactText(content, patterns, session, tracker("message", { at: `${at}.content` })).text
   }
   if (isCallable(content)) return null
   if (!content || typeof content !== "object") return content
@@ -1264,7 +1281,7 @@ function redactMessageContent(content, patterns, session, track, at) {
       } catch {
         continue
       }
-      list = assignIndex(list, j, redactEntry(entry, patterns, session, track, `${at}.content[${j}]`))
+      list = assignIndex(list, j, redactEntry(entry, patterns, session, tracker, `${at}.content[${j}]`))
     }
     return list
   }
@@ -1274,9 +1291,9 @@ function redactMessageContent(content, patterns, session, track, at) {
   // no longer works. Any other object is walked as ordinary payload.
   const type = tryRead(content, "type")
   if (type.ok && typeof type.value === "string") {
-    return redactEntry(content, patterns, session, track, `${at}.content`)
+    return redactEntry(content, patterns, session, tracker, `${at}.content`)
   }
-  return redactValue(content, patterns, session, track("message", { at: `${at}.content` }), `${at}.content`)
+  return redactValue(content, patterns, session, tracker("message", { at: `${at}.content` }), `${at}.content`)
 }
 
 /**
@@ -1290,7 +1307,7 @@ function redactMessageContent(content, patterns, session, track, at) {
  * the whole state) rejects every write, so the masked fields are collected into a
  * copy instead of throwing out of the hook.
  */
-function redactMessageFields(message, patterns, session, track, at) {
+function redactMessageFields(message, patterns, session, tracker, at) {
   let out = message
   const write = (key, value) => {
     out = assignField(out, key, value)
@@ -1305,10 +1322,10 @@ function redactMessageFields(message, patterns, session, track, at) {
     if (IDENTIFIER_KEYS.has(key) && (item === null || typeof item !== "object")) continue
     if (typeof item === "string") {
       if (!item) continue
-      const masked = redactText(item, patterns, session, track("message", { at: `${at}.${key}` })).text
+      const masked = redactText(item, patterns, session, tracker("message", { at: `${at}.${key}` })).text
       if (masked !== item) write(key, masked)
     } else if (item && typeof item === "object") {
-      const masked = redactValue(item, patterns, session, track, `${at}.${key}`)
+      const masked = redactValue(item, patterns, session, tracker("message", { at: `${at}.${key}` }), `${at}.${key}`)
       if (masked !== item) write(key, masked)
     }
   }
@@ -1321,7 +1338,7 @@ function redactMessageFields(message, patterns, session, track, at) {
     out,
     patterns,
     session,
-    (field) => track("message", { at: field }),
+    (field) => tracker("message", { at: field }),
     at,
     (key, item) =>
       key === "content" ||
@@ -1395,7 +1412,7 @@ const REQUEST_ROOT_PROTECTED = new Set([
  * rejected, the hook fails closed by throwing, which opencode reports instead of
  * sending the request.
  */
-function redactRequestFields(request, patterns, session, track) {
+function redactRequestFields(request, patterns, session, tracker) {
   // Protect the routing identity only on the request root itself. Keying off the
   // name alone would exempt a payload field called `kind` or `result` at any
   // depth (`options.kind = "<secret>"`), which is data and must be masked.
@@ -1422,7 +1439,7 @@ function redactRequestFields(request, patterns, session, track) {
       masked = null
     } else if (typeof item === "string") {
       if (!item) continue
-      masked = redactText(item, patterns, session, track("request", { at: key })).text
+      masked = redactText(item, patterns, session, tracker("request", { at: key })).text
     } else if (typeof item === "object") {
       // `tools` is the one payload whose key names are a contract with the
       // model: a tool is dispatched by its name and its `input` JSON Schema
@@ -1433,7 +1450,7 @@ function redactRequestFields(request, patterns, session, track) {
         item,
         patterns,
         session,
-        track("request", { at: key }),
+        tracker("request", { at: key }),
         key,
         ignore,
         key === "tools",
@@ -1728,7 +1745,7 @@ const HANDLED_BY_MEDIA = new Set(["media", "filename"])
  * Redact every text-bearing field of a V2 session request in place.
  * @param {{ system?: unknown, messages?: unknown }} request
  */
-export function redactRequest(request, patterns, session, track) {
+export function redactRequest(request, patterns, session, tracker) {
   if (!request || typeof request !== "object") return
   if (hasToJSON(request)) {
     // The request itself is serialized wholesale: a hook here emits whatever it
@@ -1745,14 +1762,14 @@ export function redactRequest(request, patterns, session, track) {
   // `finally`, so the early returns below (a malformed `messages`) cannot skip
   // them either.
   try {
-    redactTranscript(request, patterns, session, track)
+    redactTranscript(request, patterns, session, tracker)
   } finally {
-    redactRequestFields(request, patterns, session, track)
+    redactRequestFields(request, patterns, session, tracker)
   }
 }
 
 /** Mask `system` and `messages` in place; called by `redactRequest`. */
-function redactTranscript(request, patterns, session, track) {
+function redactTranscript(request, patterns, session, tracker) {
   // Reading a property can throw (a getter on a hostile/accessor-backed payload).
   // Guard each read so one bad field cannot abort the masking of the rest.
   let system
@@ -1761,7 +1778,7 @@ function redactTranscript(request, patterns, session, track) {
   } catch {
     system = undefined
   }
-  const nextSystem = redactSystemValue(stripToJSON(system), patterns, session, track)
+  const nextSystem = redactSystemValue(stripToJSON(system), patterns, session, tracker)
   if (nextSystem !== system) {
     try {
       request.system = nextSystem
@@ -1780,7 +1797,7 @@ function redactTranscript(request, patterns, session, track) {
   if (typeof messages === "string") {
     // Not a valid V2 shape, but still text on the wire.
     if (messages) {
-      const masked = redactText(messages, patterns, session, track("message", { at: "messages" })).text
+      const masked = redactText(messages, patterns, session, tracker("message", { at: "messages" })).text
       try {
         request.messages = masked
       } catch {
@@ -1790,7 +1807,7 @@ function redactTranscript(request, patterns, session, track) {
     return
   }
   if (messages && typeof messages === "object" && !Array.isArray(messages)) {
-    const masked = maskUnknownValue(messages, patterns, session, collectUnknown(track), "messages", new Map(), 0, false)
+    const masked = maskUnknownValue(messages, patterns, session, tracker, "messages", new Map(), 0, false)
     try {
       request.messages = masked
     } catch {
@@ -1809,7 +1826,7 @@ function redactTranscript(request, patterns, session, track) {
     }
     if (typeof message === "string") {
       // A bare string entry is malformed but still carries text.
-      messages = assignIndex(messages, i, redactEntry(message, patterns, session, track, `messages[${i}]`))
+      messages = assignIndex(messages, i, redactEntry(message, patterns, session, tracker, `messages[${i}]`))
       continue
     }
     if (!message || typeof message !== "object") continue
@@ -1825,9 +1842,9 @@ function redactTranscript(request, patterns, session, track) {
     } catch {
       content = undefined
     }
-    const maskedContent = redactMessageContent(content, patterns, session, track, at)
+    const maskedContent = redactMessageContent(content, patterns, session, tracker, at)
     if (maskedContent !== content) message = assignField(message, "content", maskedContent)
-    message = redactMessageFields(message, patterns, session, track, at)
+    message = redactMessageFields(message, patterns, session, tracker, at)
 
     messages = assignIndex(messages, i, message)
   }

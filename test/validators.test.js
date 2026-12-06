@@ -1,9 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { validators } from "../src/patterns.js"
-
-const {
+import {
   snils,
   inn10,
   inn12,
@@ -24,7 +22,7 @@ const {
   imei,
   ipv4,
   ipv6,
-} = validators
+} from "../src/patterns.js"
 
 test("snils: accepts valid values (including mod 101 and 100/101 boundaries)", () => {
   assert.equal(snils("112-233-445 95"), true)
