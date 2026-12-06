@@ -683,11 +683,12 @@ test("a fully frozen request with clean options does not throw and values stay u
   assert.equal(request.sessionID, "ses_frozen")
 })
 
-test("a fully frozen request with a secret in options degrades instead of failing the call", () => {
-  // The root is frozen, so a masked copy can be neither installed nor deleted.
-  // Failing the call would turn every sealed request into an outage, so the
-  // policy matches the transcript branches (a frozen root is a documented
-  // limitation): the hook stays silent and the caller keeps its reference.
+test("a fully frozen request with a secret in options fails closed instead of shipping it", () => {
+  // The root is frozen, so a masked copy can be neither installed nor deleted, and
+  // the payload itself is frozen too, so the in-place walk cannot reach it either.
+  // The secret would otherwise reach the provider verbatim, so the hook fails the
+  // call. A frozen root is only tolerated while there is nothing to mask: see the
+  // next test, which pins that half of the policy.
   const request = Object.freeze({
     sessionID: "ses_frozen2",
     model: Object.freeze({ providerID: "p", id: "m" }),
@@ -697,8 +698,221 @@ test("a fully frozen request with a secret in options degrades instead of failin
   })
   const { track } = makeTrack()
 
+  assert.throws(
+    () => redactRequest(request, makePatterns(), makeSession(), track),
+    /could not mask request field "options"/,
+  )
+})
+
+test("a frozen request with frozen tools fails closed instead of shipping the descriptions", () => {
+  // Same wall as the options case above, but through the payload whose keys are a
+  // contract: the descriptions and schema values must be masked, the keys must
+  // not, and with the root frozen neither can be installed.
+  const request = Object.freeze({
+    sessionID: "ses_frozen4",
+    model: Object.freeze({ providerID: "p", id: "m" }),
+    system: Object.freeze([]),
+    messages: Object.freeze([]),
+    tools: Object.freeze({
+      read: Object.freeze({ description: "SECRET_TOOL_DESC", input: Object.freeze({ type: "object" }) }),
+    }),
+  })
+  const { track } = makeTrack()
+
+  assert.throws(
+    () => redactRequest(request, makePatterns(), makeSession(), track),
+    /could not mask request field "tools"/,
+  )
+})
+
+test("frozen tools on a writable root are still masked", () => {
+  // Control: the failure above is the frozen *root*, not the frozen payload. A
+  // sealed `tools` catalogue can be replaced by a masked copy on a writable root.
+  const request = {
+    sessionID: "ses_frozen5",
+    model: { providerID: "p", id: "m" },
+    system: [],
+    messages: [],
+    tools: Object.freeze({
+      read: Object.freeze({ description: "SECRET_TOOL_DESC", input: Object.freeze({ type: "object" }) }),
+    }),
+  }
+  const { track } = makeTrack()
+
   assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), track))
-  assert.equal(request.options.token, "SECRET_FROZEN_ROOT")
+  assert.match(request.tools.read.description, PLACEHOLDER_RE)
+  assert.equal(Object.keys(request.tools)[0], "read", "a tool name is a dispatch contract")
+})
+
+test("a getter-only options field that cannot be installed and holds no secret does not fail the call", () => {
+  // The trickiest half of the policy: the install path *is* reached (a getter
+  // without a setter cannot be written, and a non-configurable property cannot be
+  // deleted), but the value it hands out carries nothing to mask. What the field
+  // serializes to is what distinguishes this from the leaking case: it is clean, so
+  // failing the call would be an outage for no security gain.
+  const request = { system: [], messages: [] }
+  Object.defineProperty(request, "options", {
+    get() {
+      return { flag: true }
+    },
+    enumerable: true,
+    configurable: false,
+  })
+  const { track } = makeTrack()
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), track))
+})
+
+test("a frozen root with clean values that only differ by serialization does not fail the call", () => {
+  // Regression from the first attempt at this fix: comparing the field's current
+  // value with the masked copy structurally declared every one of these a leak,
+  // because the mask legitimately differs from a clean original — it drops a
+  // `toJSON` hook and rewrites a `Date` through its own serialization. The wire
+  // form is what decides: both sides serialize to the same clean bytes.
+  const cases = [
+    { label: "a Date", options: { at: new Date(0) } },
+    {
+      label: "a clean toJSON hook",
+      make: () => ({ flag: true, toJSON: () => ({ flag: true }) }),
+    },
+  ]
+  for (const { label, make, options } of cases) {
+    const { track } = makeTrack()
+    const request = Object.freeze({
+      sessionID: "ses_frozen7",
+      model: Object.freeze({ providerID: "p", id: "m" }),
+      system: Object.freeze([]),
+      messages: Object.freeze([]),
+      options: Object.freeze(make ? make() : options),
+    })
+    assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), track), `frozen root with ${label} must not fail the call`)
+  }
+})
+
+test("a frozen root with clean tools that carry a Date does not fail the call", () => {
+  const request = Object.freeze({
+    sessionID: "ses_frozen8",
+    model: Object.freeze({ providerID: "p", id: "m" }),
+    system: Object.freeze([]),
+    messages: Object.freeze([]),
+    tools: Object.freeze({
+      read: Object.freeze({ description: "clean", modifiedAt: new Date(0) }),
+    }),
+  })
+  const { track } = makeTrack()
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), track))
+})
+
+test("a Date next to a secret in the same frozen options still fails closed", () => {
+  // The control for the two tests above: the harmless shapes must not become an
+  // excuse to ship a secret. Here the field holds both a `Date` and a secret, so
+  // the wire form the provider would receive carries it and the failed install
+  // must throw.
+  const request = Object.freeze({
+    sessionID: "ses_frozen9",
+    model: Object.freeze({ providerID: "p", id: "m" }),
+    system: Object.freeze([]),
+    messages: Object.freeze([]),
+    options: Object.freeze({ at: new Date(0), token: "SECRET_BOTH" }),
+  })
+  const { track } = makeTrack()
+
+  assert.throws(
+    () => redactRequest(request, makePatterns(), makeSession(), track),
+    /could not mask request field "options"/,
+  )
+})
+
+test("a secret that exists only in the serialized form of a frozen options field fails closed", () => {
+  // The walk cannot see this one: the object holds no secret as a field value, only
+  // a `toJSON` hook that emits one. A match count collected by the walk would miss
+  // it, so the check has to serialize the field and probe the bytes instead. Same
+  // for a callable carrying its own hook, which serializes through it.
+  const hookOnly = () => ({
+    flag: true,
+    toJSON: () => ({ token: "SECRET_HOOK_ONLY" }),
+  })
+  const callableOnly = () => {
+    const call = () => {}
+    call.toJSON = () => ({ token: "SECRET_CALLABLE_ONLY" })
+    return call
+  }
+  for (const [label, value] of [["a toJSON hook", hookOnly], ["a callable hook", callableOnly]]) {
+    const request = Object.freeze({
+      sessionID: "ses_frozen10",
+      model: Object.freeze({ providerID: "p", id: "m" }),
+      system: Object.freeze([]),
+      messages: Object.freeze([]),
+      options: Object.freeze(value()),
+    })
+    const { track } = makeTrack()
+
+    assert.throws(
+      () => redactRequest(request, makePatterns(), makeSession(), track),
+      /could not mask request field "options"/,
+      `a secret behind ${label} must fail closed`,
+    )
+  }
+})
+
+test("a secret in a nested toJSON of a frozen options field fails closed", () => {
+  const request = Object.freeze({
+    sessionID: "ses_frozen11",
+    model: Object.freeze({ providerID: "p", id: "m" }),
+    system: Object.freeze([]),
+    messages: Object.freeze([]),
+    options: Object.freeze({
+      nested: Object.freeze({ toJSON: () => ({ token: "SECRET_NESTED_HOOK" }) }),
+    }),
+  })
+  const { track } = makeTrack()
+
+  assert.throws(
+    () => redactRequest(request, makePatterns(), makeSession(), track),
+    /could not mask request field "options"/,
+  )
+})
+
+test("a failed install does not leave probe mappings in the session", () => {
+  // The field is abandoned when the hook throws, so the probe that decided to throw
+  // must not mint placeholders in the live mapping: they would sit there until TTL
+  // or LRU eviction, and eviction can push out a mapping that is actually in use.
+  // The value hides its secret behind `toJSON`, so only the wire probe sees it.
+  const callable = () => {}
+  callable.toJSON = () => ({ token: "SECRET_ONLY_IN_WIRE" })
+  const request = Object.freeze({
+    sessionID: "ses_frozen12",
+    model: Object.freeze({ providerID: "p", id: "m" }),
+    system: Object.freeze([]),
+    messages: Object.freeze([]),
+    options: Object.freeze(callable),
+  })
+  const session = makeSession()
+  const { track } = makeTrack()
+
+  assert.throws(
+    () => redactRequest(request, makePatterns(), session, track),
+    /could not mask request field "options"/,
+  )
+  assert.equal(session.forward.size, 0, "an abandoned field must not register placeholders")
+})
+
+test("a frozen request with nothing to mask does not fail the call", () => {
+  // The other half of the same policy: a sealed request is normal Immer-shaped
+  // state, so a hook that throws merely because the root is frozen would turn
+  // every such request into an outage. Only a payload that actually carries
+  // something to mask makes the failure the safer outcome.
+  const request = Object.freeze({
+    sessionID: "ses_frozen3",
+    model: Object.freeze({ providerID: "p", id: "m" }),
+    system: Object.freeze([{ type: "text", text: "clean" }]),
+    messages: Object.freeze([]),
+    options: Object.freeze({ flag: true }),
+  })
+  const { track } = makeTrack()
+
+  assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), track))
 })
 
 test("options with a non-enumerable own toJSON that returns a secret does not leak after JSON.stringify", () => {

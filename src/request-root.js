@@ -145,7 +145,44 @@ export function redactRequestFields(request, patterns, session, tracker) {
     // does not own (the value a getter just returned), which the read-back has
     // already rejected.
     if (masked !== item && !hidesFromWalk(item) && isEquivalentPayload(masked, item)) continue
-    installRequestField(request, key, masked)
+    if (!installRequestField(request, key, masked)) {
+      // The field could not be written, so it still answers on every read. The one
+      // question that decides between "a leak" and "nothing to do" is whether the
+      // *wire form* of the field holds something the engine would mask, so the field
+      // is serialized as it stands and probed. Structure and match counts are both
+      // wrong here: the mask legitimately differs from a clean original (it drops a
+      // `toJSON` hook, it rewrites a `Date` through its own serialization), so a
+      // structural check calls ordinary sealed traffic a leak; while the walk's own
+      // match count sees nothing when the secret exists only in the serialization (a
+      // `toJSON` hook, or a callable carrying one).
+      let wire
+      try {
+        wire = JSON.stringify(request[key])
+      } catch {
+        // Unserializable: `JSON.stringify` of the whole request would fail too, so
+        // this field cannot reach the provider. Keep the other fields.
+        continue
+      }
+      // Probe with a scratch session: this field is about to be abandoned, so the
+      // matches must not mint placeholders in the live one (they would sit in the
+      // mapping until TTL/LRU eviction, and eviction can push out a mapping that is
+      // actually in use). Only the match count is read here.
+      const probeSession = {
+        prefix: typeof session?.prefix === "string" && session.prefix ? session.prefix : "__VG_",
+        getOrCreatePlaceholder: () => "",
+      }
+      if (wire !== undefined && redactText(wire, patterns, probeSession, () => {}).matches.length > 0) {
+        // A secret would ship verbatim (the root and `options`/`tools` frozen at
+        // once, a getter handing out a fresh plaintext copy, or a `toJSON` that
+        // emits one). Fail closed: a failed request is recoverable, a leaked one is
+        // not. A field that serializes clean — a class instance with clean data, a
+        // `Date`, a hook that re-emits the same clean object — degrades silently,
+        // since throwing merely because opencode hands over sealed state would turn
+        // every such request into an outage for no security gain.
+        throw new Error(`vibeguard: could not mask request field "${key}"`)
+      }
+      continue
+    }
     // Only an installed copy leaves the original alive: the in-place walk mutates
     // the object every reference already sees, so there is nothing to repair.
     if (masked !== item && item && typeof item === "object") replaced.set(item, masked)
@@ -233,6 +270,9 @@ function isEquivalentPayload(a, b, depth = 0, seen = new Map()) {
  * (or a non-writable data property) in strict mode it throws, and in sloppy
  * settings it is silently ignored. Reading the field back is the only reliable
  * check, and a mismatch means the original is still live on the wire.
+ *
+ * Returns whether the masked value is now what the field reads back. The caller
+ * decides what a failure means: only it knows whether there was anything to mask.
  */
 function installRequestField(request, key, masked) {
   // A plain assignment is not enough on its own: on a getter without a setter
@@ -260,13 +300,13 @@ function installRequestField(request, key, masked) {
       enumerable,
       configurable: true,
     })
-    if (readBackMasked(request, key, masked)) return
+    if (readBackMasked(request, key, masked)) return true
   } catch {
     // Non-configurable, a frozen root or a hostile trap: try the next strategy.
   }
   try {
     request[key] = masked
-    if (readBackMasked(request, key, masked)) return
+    if (readBackMasked(request, key, masked)) return true
   } catch {
     // A getter without a setter or a non-writable property: fall through.
   }
@@ -277,19 +317,8 @@ function installRequestField(request, key, masked) {
   } catch {
     // Non-configurable: nothing can be removed either.
   }
-  if (readBackMasked(request, key, masked)) return
-  // A frozen root is the documented limitation: the transcript branches hit the
-  // same wall and keep their copy to themselves rather than failing the call, so
-  // a sealed request degrades to a no-op here too. Turning it into a throw would
-  // make every request an outage the moment opencode hands over frozen state.
-  let frozen = false
-  try {
-    frozen = Object.isFrozen(request)
-  } catch {
-    frozen = false
-  }
-  if (frozen) return
-  throw new Error(`vibeguard: could not mask request field "${key}"`)
+  if (readBackMasked(request, key, masked)) return true
+  return false
 }
 
 /**
