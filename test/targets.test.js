@@ -3307,3 +3307,26 @@ test("a revoked Proxy fails closed instead of aborting the request", () => {
   assert.doesNotThrow(() => redactRequest(request, makePatterns(), makeSession(), (source, base) => () => {}))
   assert.equal(wireSecret(request), false)
 })
+
+test("the field walk reports under the source of its container", () => {
+  // A part's leftover fields were masked by the `unknown` walk and a message's by
+  // the `message` walk; both now share one loop, so the log source is the only
+  // thing that still tells them apart. A refactor that unifies the loop must not
+  // silently relabel either side.
+  const session = makeSession()
+  const { matches, track } = makeTrack()
+
+  redactRequest(
+    {
+      system: [],
+      messages: [{ role: "user", content: [{ type: "text", text: "plain", extra: "SECRET_PART" }], custom: "SECRET_MESSAGE" }],
+    },
+    makePatterns(),
+    session,
+    track,
+  )
+
+  const byOriginal = (value) => matches.filter((m) => m.original === value).map((m) => m.source)
+  assert.deepEqual(byOriginal("SECRET_PART"), ["unknown"], "a part's leftover field keeps the unknown source")
+  assert.deepEqual(byOriginal("SECRET_MESSAGE"), ["message"], "a message's leftover field keeps the message source")
+})

@@ -213,31 +213,39 @@ function redactResultExtras(result, patterns, session, onMatch, pathPrefix) {
 }
 
 /**
- * Mask every field of a known part other than the ones its branch already
- * handled.
+ * Mask every field of a container other than the ones already handled, values
+ * and key names alike.
  *
- * A known part type is not a promise that its shape is closed: a tool or a
- * future V2 revision can add a string field to `text`, `tool-call` or
- * `compaction`, and leaving it untouched would export it in cleartext.
+ * A part and a message are the same kind of value here: a known type is not a
+ * promise that its shape is closed, so a tool or a future V2 revision can add a
+ * string field to `text`, `tool-call`, `compaction` or a message body, and
+ * leaving it untouched would export it in cleartext. Both callers differ only in
+ * which fields their branch already masked (`handled`) and in the log `source`
+ * the mask is reported under, so the walk lives here once.
  *
  * `IDENTIFIER_KEYS` are protocol identity, but only while the value really is a
  * scalar: a container parked under `id`/`name`/`mime` is payload, not identity,
  * and is masked like any other object. That mirrors the rule `maskUnknownValue`
  * already applies to unknown parts.
  *
- * Masks in place when possible. A frozen part rejects the write, so the masked
- * fields are collected into a copy and returned; the caller writes it back one
- * level up. Never throws, so a frozen part keeps the rest of the request masked.
+ * Masks in place when possible. A frozen container rejects the write, so the
+ * masked fields are collected into a copy and returned; the caller writes it back
+ * one level up. Never throws, so a frozen part keeps the rest of the request
+ * masked.
+ *
+ * Field names are payload as well. Handled fields and `toJSON` keep their name
+ * unconditionally: the branch has already masked their value, and renaming the
+ * main field would break the part or message shape.
  */
-function redactRemainingFields(part, handled, patterns, session, tracker, at) {
-  let out = part
+function maskRemainingFields(container, handled, source, patterns, session, tracker, at) {
+  let out = container
   const write = (key, value) => {
     out = assignField(out, key, value)
   }
-  for (const key of Object.keys(part)) {
+  for (const key of Object.keys(container)) {
     if (handled.has(key)) continue
     if (key === "toJSON") continue
-    const item = part[key]
+    const item = container[key]
     if (isCallable(item)) {
       // A callable is not data: a plain function vanishes from JSON, but one with
       // its own `toJSON` is serialized through it. Drop it rather than let it fall
@@ -248,29 +256,32 @@ function redactRemainingFields(part, handled, patterns, session, tracker, at) {
     if (IDENTIFIER_KEYS.has(key) && (item === null || typeof item !== "object")) continue
     if (typeof item === "string") {
       if (!item) continue
-      const masked = redactText(item, patterns, session, tracker("unknown", { at: `${at}.${key}` })).text
+      const masked = redactText(item, patterns, session, tracker(source, { at: `${at}.${key}` })).text
       if (masked !== item) write(key, masked)
     } else if (item && typeof item === "object") {
-      const masked = redactValue(item, patterns, session, tracker("unknown", { at: `${at}.${key}` }), `${at}.${key}`)
+      const masked = redactValue(item, patterns, session, tracker(source, { at: `${at}.${key}` }), `${at}.${key}`)
       if (masked !== item) write(key, masked)
     }
   }
-  // Field names are payload as well. Protocol identity stays verbatim only while
-  // its value is a scalar, the same rule the values obey above. Handled fields
-  // (`text`/`input`/`result`) and `toJSON` keep their name unconditionally: the
-  // branch has already masked their value, and renaming the main field would
-  // break the part shape.
   return maskKeys(
     out,
     patterns,
     session,
-    (field) => tracker("unknown", { at: field }),
+    (field) => tracker(source, { at: field }),
     at,
     (key, item) =>
       handled.has(key) ||
       key === "toJSON" ||
       (IDENTIFIER_KEYS.has(key) && (item === null || typeof item !== "object")),
   )
+}
+
+/**
+ * Mask the fields of a known part other than the ones its branch already handled
+ * (`text`, `input`, `result`, `media`/`filename`, per `handled`).
+ */
+function redactRemainingFields(part, handled, patterns, session, tracker, at) {
+  return maskRemainingFields(part, handled, "unknown", patterns, session, tracker, at)
 }
 
 /**
@@ -826,43 +837,9 @@ function redactMessageContent(content, patterns, session, tracker, at) {
  * copy instead of throwing out of the hook.
  */
 function redactMessageFields(message, patterns, session, tracker, at) {
-  let out = message
-  const write = (key, value) => {
-    out = assignField(out, key, value)
-  }
-  for (const key of Object.keys(message)) {
-    if (key === "content" || key === "toJSON") continue
-    const item = message[key]
-    if (isCallable(item)) {
-      write(key, null)
-      continue
-    }
-    if (IDENTIFIER_KEYS.has(key) && (item === null || typeof item !== "object")) continue
-    if (typeof item === "string") {
-      if (!item) continue
-      const masked = redactText(item, patterns, session, tracker("message", { at: `${at}.${key}` })).text
-      if (masked !== item) write(key, masked)
-    } else if (item && typeof item === "object") {
-      const masked = redactValue(item, patterns, session, tracker("message", { at: `${at}.${key}` }), `${at}.${key}`)
-      if (masked !== item) write(key, masked)
-    }
-  }
-  // A message key is payload too (`providerMetadata`, `error`, or any field a
-  // newer revision adds). Identity keys are kept while their value is scalar,
-  // and `content`/`toJSON` keep their name unconditionally: `content` is the
-  // message body the branch above already masked, so renaming it would drop the
-  // whole message from the wire shape.
-  return maskKeys(
-    out,
-    patterns,
-    session,
-    (field) => tracker("message", { at: field }),
-    at,
-    (key, item) =>
-      key === "content" ||
-      key === "toJSON" ||
-      (IDENTIFIER_KEYS.has(key) && (item === null || typeof item !== "object")),
-  )
+  // `content` is the body the caller already masked, so it keeps both its value
+  // and its name; renaming it would drop the whole message from the wire shape.
+  return maskRemainingFields(message, MESSAGE_HANDLED_FIELDS, "message", patterns, session, tracker, at)
 }
 
 /** Fields a `text`/`reasoning`/`compaction` branch has already masked itself. */
@@ -878,6 +855,12 @@ const HANDLED_BY_TOOL_RESULT = new Set(["result"])
  * entry: `IDENTIFIER_KEYS` already keeps every scalar discriminator verbatim.
  */
 const HANDLED_BY_MEDIA = new Set(["media", "filename"])
+/**
+ * Fields a message branch has already masked itself. `content` is the body
+ * `redactMessageContent` returned; the `handled` walk skips it by value and the
+ * key mask keeps its name, so a renamed `content` cannot drop the message.
+ */
+const MESSAGE_HANDLED_FIELDS = new Set(["content"])
 
 /**
  * Redact every text-bearing field of a V2 session request in place.
