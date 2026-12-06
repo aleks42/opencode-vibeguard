@@ -1,5 +1,5 @@
 import { redactText } from "./engine.js"
-import { maskKeys, redactDeep, restoreDeep, isJsonDataValueKey, isSchemaStructureValue } from "./deep.js"
+import { maskKeys, restoreDeep } from "./deep.js"
 import { restoreText } from "./restore.js"
 import { isProxy } from "./util.js"
 import {
@@ -14,6 +14,7 @@ import {
   stripToJSON,
   tryRead,
 } from "./safe.js"
+import { IDENTIFIER_KEYS, maskUnknownValue, redactUnknownPart, redactValue, toTracker, withField } from "./unknown.js"
 
 /**
  * OpenCode V2 request shapes (see `@opencode/ai` `schema/messages`):
@@ -39,76 +40,6 @@ import {
  * `media` is not here: it has a label field of its own and gets a branch.
  */
 const SKIP_PART_TYPES = new Set(["effort"])
-
-/**
- * Two callback shapes coexist here and are NOT interchangeable:
- *
- *   tracker   = (source, base) => collector   built by `src/index.js`, passed
- *                                             into `redactRequest`
- *   collector = (match) => void               expected by `redactText`,
- *                                             `redactDeep` and `maskKeys`
- *
- * Mixing them fails silently: a collector handed to a walk that expects a
- * tracker is *returned* by `tracker(source, base)` and then discarded, so the
- * value is masked but the match never reaches the log. That was a real defect
- * (see `test/match-collector.test.js`), so the conversions below are the only
- * places an adapter is allowed.
- */
-
-/** Wrap a collector so every match is reported with a field path. */
-function withField(onMatch, field) {
-  if (typeof onMatch !== "function") return undefined
-  return (match) => onMatch({ ...match, field })
-}
-
-/**
- * Turn a collector into a tracker for the fail-closed walk, which asks for the
- * field path per match (`base.at`) instead of per call site.
- *
- * Never wrap a value that already is a tracker: the walk would treat the
- * collector it returns as the collector to call, and drop the match.
- */
-function toTracker(onMatch) {
-  if (typeof onMatch !== "function") return undefined
-  return (source, base) => (match) => onMatch({ ...match, field: base?.at })
-}
-
-/** Redact a possibly-string, possibly-object value (returns the replacement). */
-function redactValue(value, patterns, session, onMatch, pathPrefix, ignore, preserveKeys = false) {
-  if (typeof value === "string") {
-    if (!value) return value
-    return redactText(value, patterns, session, withField(onMatch, pathPrefix)).text
-  }
-  if (isCallable(value)) {
-    // A plain function disappears from JSON, but one carrying its own `toJSON`
-    // is serialized through it and would re-expose the original secret. Payload
-    // never carries callables, so drop it instead of guessing.
-    return null
-  }
-  if (!value || typeof value !== "object") return value
-  if (containsNonPlain(value)) {
-    // `redactDeep` walks plain objects and arrays in place: mutating a custom
-    // class could break the known parts that rely on it, and it cannot replace
-    // an element it does not own. Anything non-plain (at any depth) is still
-    // payload of a known part, so it must fail closed — return a masked copy
-    // instead of passing the original through.
-    return maskUnknownValue(
-      value,
-      patterns,
-      session,
-      toTracker(onMatch),
-      pathPrefix,
-      new Map(),
-      0,
-      false,
-      ignore,
-      preserveKeys,
-    )
-  }
-  // `redactDeep` masks values in place and keys by copy-on-write; a hostile
-  // container that rejects a key rename is returned as a masked copy.
-  return redactDeep(value, patterns, session, onMatch, pathPrefix, ignore, preserveKeys)
-}
 
 /**
  * Mask one entry that may be a bare string or a part.
@@ -175,6 +106,12 @@ function redactSystem(system, patterns, session, tracker) {
   }
   return list
 }
+
+/** `content` result entry fields that carry structure, not payload. */
+const CONTENT_ENTRY_KEYS = new Set(["type", "text", "uri", "name", "mimeType", "mediaType"])
+
+/** Known `tool-result` fields that carry structure: `type` is the discriminator, `value` the payload. */
+const RESULT_SHAPE_KEYS = new Set(["type", "value"])
 
 /**
  * `tool-result.result`: the payload lives in `value` for the known `json`/`text`/
@@ -274,191 +211,6 @@ function redactResultExtras(result, patterns, session, onMatch, pathPrefix) {
     }
   }
   return maskKeys(result, patterns, session, (field) => withField(onMatch, field), pathPrefix, (key) => RESULT_SHAPE_KEYS.has(key))
-}
-
-/** `content` result entry fields that carry structure, not payload. */
-const CONTENT_ENTRY_KEYS = new Set(["type", "text", "uri", "name", "mimeType", "mediaType"])
-
-/** Known `tool-result` fields that carry structure: `type` is the discriminator, `value` the payload. */
-const RESULT_SHAPE_KEYS = new Set(["type", "value"])
-
-/**
- * Field names that carry protocol identity rather than free-form text. Even
- * though `redactText` only ever replaces secret-shaped substrings (it never
- * rewrites a whole value), masking these could still break protocol semantics,
- * e.g. a `uuid`-shaped `id` or a tool `name`. Applied only to the **root** of a
- * part (the protocol level); a nested payload is data, so a nested `name`/`kind`
- * field is masked like any other string.
- */
-const IDENTIFIER_KEYS = new Set([
-  "id",
-  "name",
-  "type",
-  "role",
-  "provider",
-  "namespace",
-  "mime",
-  "mediaType",
-  "providerID",
-  "modelID",
-  "variant",
-  "kind",
-  "status",
-])
-
-/** Value substituted for content below `MAX_DEPTH`, or for an uninspectable object. */
-const REDACTED_MARKER = "[redacted]"
-
-/**
- * Build a fail-closed, masked copy of an unknown value.
- *
- * Unlike `redactDeep` (which deliberately walks only plain objects so it never
- * mutates the custom classes used by known parts), this returns a fresh value
- * and also descends into non-plain objects and arrays, because an unknown part
- * may be class-backed and must not silently leak. Returning a copy (rather than
- * mutating in place) closes three leaks at once: accessor-only and frozen
- * properties cannot be rewritten in place, and a custom `toJSON` would otherwise
- * re-introduce the original secret during serialization. `redactText` only
- * rewrites secret-shaped substrings, so non-matching values stay identical.
- *
- * `cache` maps each source object to the copy already produced for it, so
- * repeated (non-cyclic) references share one masked copy and cycles terminate
- * without ever returning the original. `MAX_DEPTH` and uninspectable objects
- * (e.g. a Proxy whose `ownKeys` throws) yield `REDACTED_MARKER` — never the
- * original — so the fail-closed guarantee holds for hostile inputs too.
- */
-function maskUnknownValue(value, patterns, session, tracker, path, cache, depth, root, ignore, preserveKeys = false) {
-  if (typeof value === "string") {
-    const matched = []
-    const masked = redactText(value, patterns, session, (m) => matched.push(m)).text
-    if (masked !== value) {
-      // `tracker` reports per call site; a caller may pass one that returns a
-      // no-op collector, so invoke it only when it exists.
-      const collector = typeof tracker === "function" ? tracker("unknown", { at: path }) : undefined
-      if (typeof collector === "function") for (const m of matched) collector(m)
-    }
-    return masked
-  }
-  if (!value || typeof value !== "object") return value
-  // Bound recursion: real requests are shallow; deeper content is dropped rather
-  // than passed through unmasked.
-  if (depth > MAX_DEPTH) return REDACTED_MARKER
-  const cached = cache.get(value)
-  if (cached !== undefined) return cached
-
-  if (Array.isArray(value)) {
-    const out = new Array(value.length)
-    cache.set(value, out)
-    for (let i = 0; i < value.length; i++) {
-      let item
-      try {
-        item = value[i]
-      } catch {
-        out[i] = REDACTED_MARKER
-        continue
-      }
-      // Drop callables the same way the object branch does: a plain function
-      // disappears from JSON, but one carrying its own `toJSON` is serialized
-      // through that hook and would put the original secret back on the wire.
-      if (typeof item === "function") {
-        out[i] = null
-        continue
-      }
-      out[i] = maskUnknownValue(item, patterns, session, tracker, `${path}[${i}]`, cache, depth + 1, false, ignore, preserveKeys)
-    }
-    return out
-  }
-
-  const out = {}
-  cache.set(value, out)
-  let keys
-  try {
-    keys = Object.keys(value)
-  } catch {
-    // Uninspectable (e.g. Proxy throwing in ownKeys): drop it, never leak it.
-    return REDACTED_MARKER
-  }
-  for (const key of keys) {
-    // Never carry a callable: a copied own `toJSON` would re-serialize the
-    // original secret, which is exactly what returning a copy is meant to stop.
-    let item
-    try {
-      item = value[key]
-    } catch {
-      if (root && IDENTIFIER_KEYS.has(key)) out[key] = REDACTED_MARKER
-      continue
-    }
-    if (key === "toJSON" || typeof item === "function") continue
-    // A key-preserved shape keeps its structural values too, decided by value
-    // shape so a tool descriptor named `required` is not taken for a keyword.
-    // `depth` counts containers below the catalogue: 0 is `tools` itself (keys
-    // are tool names), 1 is a descriptor, 2+ is inside its schema.
-    if (preserveKeys && depth >= 2 && isSchemaStructureValue(key, item)) {
-      out[key] = item
-      continue
-    }
-    // A field the caller protects (protocol identity reached through a
-    // back-reference to the request root) is copied verbatim, name and value.
-    if (typeof ignore === "function" && ignore(value, key, item)) {
-      out[key] = item
-      continue
-    }
-    if (root && IDENTIFIER_KEYS.has(key)) {
-      // Only a scalar identifier is protocol identity; a container under an
-      // identifier key is payload and must still be masked.
-      out[key] =
-        typeof item === "string"
-          ? item
-          : maskUnknownValue(
-              item,
-              patterns,
-              session,
-              tracker,
-              `${path}.${key}`,
-              cache,
-              depth + 1,
-              false,
-              ignore,
-              preserveKeys && !(depth >= 2 && isJsonDataValueKey(key, item)),
-            )
-      continue
-    }
-    out[key] = maskUnknownValue(
-      item,
-      patterns,
-      session,
-      tracker,
-      `${path}.${key}`,
-      cache,
-      depth + 1,
-      false,
-      ignore,
-      preserveKeys && !(depth >= 2 && isJsonDataValueKey(key, item)),
-    )
-  }
-  // Keys are payload here as well: an unknown part or a tool payload can carry a
-  // secret as a field name. `IDENTIFIER_KEYS` stay verbatim only at the part
-  // root, exactly like their scalar values. A `preserveKeys` walk owns a shape
-  // whose names are a contract with the model (`tools`), so it keeps them all.
-  if (preserveKeys) return out
-  return maskKeys(
-    out,
-    patterns,
-    session,
-    (field) => tracker("unknown", { at: field }),
-    path,
-    (key, item) =>
-      (typeof ignore === "function" && ignore(value, key, item)) ||
-      (root ? IDENTIFIER_KEYS.has(key) && (item === null || typeof item !== "object") : false),
-  )
-}
-
-/**
- * Fail-closed masking for a `ContentPart` type this plugin does not know.
- * Returns a masked copy (the caller replaces the original part with it).
- */
-function redactUnknownPart(part, patterns, session, tracker, at) {
-  return maskUnknownValue(part, patterns, session, tracker, at, new Map(), 0, true)
 }
 
 /**
