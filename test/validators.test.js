@@ -165,6 +165,11 @@ test("isMoneyShape: recognises decimal amounts, keeps phone separators out", () 
   assert.equal(isMoneyShape("8 900 123 45 67"), false) // integer groups only
   assert.equal(isMoneyShape("8.900.123.45.67"), false) // dots, not spaces
   assert.equal(isMoneyShape("8.900.123.4567"), false) // four-digit tail is a group
+  // A price row is several decimal amounts, not one long integer run.
+  assert.equal(isMoneyShape("37.01 206.50 3.70"), true)
+  assert.equal(isMoneyShape("13.31 66.56 1.33 16.64"), true)
+  assert.equal(isMoneyShape("12.12.2026 11:00"), false) // not decimal amounts
+  assert.equal(isMoneyShape("37.01 "), true) // trailing space is trimmed
 })
 
 test("nationalPhone: rejects dates and money, which a nearby label otherwise lets through", () => {

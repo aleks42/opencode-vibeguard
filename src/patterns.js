@@ -247,7 +247,13 @@ export function isDateShape(input) {
  */
 export function isMoneyShape(input) {
   const s = String(input ?? "").trim()
-  return /^\d+[.,]\d{1,2}$/.test(s) || /^\d{1,3}(?:\s\d{3})+[.,]\d{1,2}$/.test(s)
+  // A single amount: `37.01`, `1 234.56`.
+  if (/^\d+[.,]\d{1,2}$/.test(s) || /^\d{1,3}(?:\s\d{3})+[.,]\d{1,2}$/.test(s)) return true
+  // A price table row: several decimal amounts separated by whitespace, as in
+  // `37.01 206.50 3.70` or `13.31 66.56 1.33 16.64`. Without this the grouped
+  // phone rule reads the run as one 9-15 digit number and masks the first price
+  // of a row whenever a phone-ish label sits nearby.
+  return /^\d+[.,]\d{1,2}(?:\s+\d+[.,]\d{1,2})+$/.test(s)
 }
 
 /**

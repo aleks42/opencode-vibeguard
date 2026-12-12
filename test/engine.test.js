@@ -170,6 +170,17 @@ test("national phone requires a nearby label", () => {
   assert.equal(redact("code 900 123 45 67", phonePatterns), "code 900 123 45 67")
 })
 
+test("the context window does not cut a word into a phone label", () => {
+  // `selectel/qwen3-27b` contains `tel` at the end of `selectel`. The context
+  // window starts 30 chars before the number, i.e. two characters into the
+  // model name, and a raw `slice` starts the window with `tel/`. That made the
+  // lookbehind see a word start and masked the first price of the row.
+  const row = "selectel/qwen3.8-27b              37.01 206.50 3.70"
+  assert.equal(redact(row, phonePatterns), row)
+  // A real label still wins: the same distance, but `tel` stands alone.
+  assert.match(redact("tel".padEnd(24) + " 8 900 123 45 67", phonePatterns), /__VG_PHONE_[a-f0-9]{12}__/)
+})
+
 test("national phone is masked exactly once (no double match on prefixed numbers)", () => {
   const out = redact("tel 8 900 123 45 67", phonePatterns)
   assert.equal((out.match(/__VG_PHONE_/g) ?? []).length, 1)

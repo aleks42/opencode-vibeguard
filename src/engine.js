@@ -152,7 +152,16 @@ export function redactText(input, patterns, session, onMatch) {
       if (rule.confirm) {
         if (!rule.confirm({ text, start, end, original })) continue
       } else if (rule.context || rule.denyContext) {
-        const from = Math.max(0, start - windowSize)
+        let from = Math.max(0, start - windowSize)
+        // A raw character window can cut a word in half and thereby invent a
+        // label that is not there. In `selectel/qwen3-27b   37.01 206.50` the
+        // window starts two characters into `selectel`, so it begins with
+        // `tel/` and the `(?<![A-Za-z])tel` phone label matches a fragment of
+        // the model name. Walk left to a non-word boundary so a lookbehind sees
+        // the same neighbour it would see in the full text.
+        if (from > 0 && /[A-Za-z0-9_]/.test(text[from - 1])) {
+          while (from > 0 && /[A-Za-z0-9_]/.test(text[from - 1])) from--
+        }
         if (rule.context) {
           const to = Math.min(text.length, end + windowSize)
           const window = `${text.slice(from, start)}\n${text.slice(end, to)}`
