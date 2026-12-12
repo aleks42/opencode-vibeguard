@@ -211,12 +211,56 @@ export function intlPhone(input) {
 }
 
 /**
+ * A calendar date is not a phone number, whatever a nearby label says: in a
+ * price list the `тел.` column header sits within the context window of the
+ * date column, and a grouped rule accepts `12.12.2026` as an 8-digit number.
+ *
+ * Covers `dd.mm.yyyy`, `dd/mm/yy`, `dd-mm-yyyy` and ISO `yyyy-mm-dd`. The parts
+ * must be plausible, not merely numeric: `12.34.56` is no calendar date and is
+ * left to the phone rule. Month lengths and leap years are not checked — a
+ * value that passes this gate is not a phone either way.
+ */
+export function isDateShape(input) {
+  const s = String(input ?? "").trim()
+  const dmy = /^(\d{1,2})[./-](\d{1,2})[./-](\d{2}|\d{4})$/.exec(s)
+  if (dmy) {
+    const day = Number(dmy[1])
+    const month = Number(dmy[2])
+    return day >= 1 && day <= 31 && month >= 1 && month <= 12
+  }
+  const iso = /^(\d{4})[./-](\d{1,2})[./-](\d{1,2})$/.exec(s)
+  if (iso) {
+    const month = Number(iso[2])
+    const day = Number(iso[3])
+    return month >= 1 && month <= 12 && day >= 1 && day <= 31
+  }
+  return false
+}
+
+/**
+ * A decimal amount is money, not a phone. A real number never carries a decimal
+ * fraction: its separators split digit groups (`8 900 123 45 67`,
+ * `8.900.123.45.67`), while a dot or a comma followed by one or two digits is a
+ * decimal point/comma (`37.01`, `12 345.67`, `1 234 567,89`). A price grouped
+ * with dots (`1.234.567`) is not listed: that shape is a dotted phone with a
+ * 3-digit tail as well, and guessing wrong there costs a missed number.
+ */
+export function isMoneyShape(input) {
+  const s = String(input ?? "").trim()
+  return /^\d+[.,]\d{1,2}$/.test(s) || /^\d{1,3}(?:\s\d{3})+[.,]\d{1,2}$/.test(s)
+}
+
+/**
  * National phone (no `+`): only phone-ish characters, 7-15 digits. This is a
  * loose shape check; precision comes from the requirement of a nearby label.
+ * Dates and grouped decimal amounts are rejected here rather than at the label
+ * gate: the label can be legitimate (`тел.` next to a date column) and only the
+ * value shape can tell that the number is not a phone.
  */
 export function nationalPhone(input) {
   const s = String(input ?? "")
   if (!/^[\d\s().-]+$/.test(s)) return false
+  if (isDateShape(s) || isMoneyShape(s)) return false
   const d = onlyDigits(s)
   return d.length >= 7 && d.length <= 15
 }
@@ -366,10 +410,17 @@ const KPP_CONTEXT = labelContext(["KPP"], ["КПП"])
 const PASSPORT_CONTEXT = labelContext(["passport"], ["паспорт", "серия"])
 // `phone` is also listed as a plain substring so camelCase labels such as
 // `mobilePhone` / `workPhone` match (the word-boundary Latin regex would not).
-const PHONE_CONTEXT = labelContext(
-  ["phone", "tel", "mobile", "cell", "call"],
-  ["тел", "телефон", "моб", "сотов", "phone"],
-)
+//
+// Cyrillic labels get a left word boundary only. Russian inflects the word
+// (`телефону`, `мобильного`), so a right boundary would reject the normal form,
+// but without the left one `тел` matches inside `ознакомительные`,
+// `представитель` and `свидетель` — and a price list saying "Цены
+// ознакомительные" then turns every number in that sentence into a phone.
+const PHONE_CONTEXT = [
+  ...labelContext(["phone", "tel", "mobile", "cell", "call"], []),
+  /(?<![А-ЯЁа-яё])(?:тел|моб|сотов)/i,
+  /phone/i,
+]
 const BANK_ACCOUNT_CONTEXT = labelContext(["account"], ["р/с", "расчетный", "расчётный", "лицевой", "номер счета", "номер счёта"])
 const OMS_CONTEXT = labelContext(["OMS", "medical insurance", "insurance policy"], ["полис", "омс", "медицинск"])
 const FOREIGN_PASSPORT_CONTEXT = labelContext(["foreign passport"], ["загранпаспорт", "заграничный", "паспорт гражданина"])

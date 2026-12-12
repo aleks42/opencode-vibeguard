@@ -16,6 +16,8 @@ import {
   kpp,
   intlPhone,
   nationalPhone,
+  isDateShape,
+  isMoneyShape,
   luhn,
   cardIin,
   card,
@@ -137,6 +139,43 @@ test("nationalPhone: accepts valid length, rejects too short/long and non-phone 
   assert.equal(nationalPhone("123456"), false)
   assert.equal(nationalPhone("1234567890123456"), false)
   assert.equal(nationalPhone("8 900 123 45 67 x"), false)
+})
+
+test("isDateShape: recognises calendar dates in the written formats", () => {
+  assert.equal(isDateShape("12.12.2026"), true)
+  assert.equal(isDateShape("01.09.2026"), true)
+  assert.equal(isDateShape("12/12/2026"), true)
+  assert.equal(isDateShape("12-12-2026"), true)
+  assert.equal(isDateShape("2026-12-12"), true)
+  assert.equal(isDateShape("12.12.26"), true)
+  assert.equal(isDateShape("12 12 2026"), false)
+  assert.equal(isDateShape("8 900 123 45 67"), false)
+  assert.equal(isDateShape("12.12.2026, 11:00"), false)
+  // Implausible parts are not a calendar date: the phone rule keeps its say.
+  assert.equal(isDateShape("12.34.56"), false)
+  assert.equal(isDateShape("99.99.9999"), false)
+})
+
+test("isMoneyShape: recognises decimal amounts, keeps phone separators out", () => {
+  assert.equal(isMoneyShape("12 345.67"), true)
+  assert.equal(isMoneyShape("1 234 567.89"), true)
+  assert.equal(isMoneyShape("12 345,67"), true)
+  assert.equal(isMoneyShape("37.01"), true)
+  assert.equal(isMoneyShape("3701.01"), true)
+  assert.equal(isMoneyShape("8 900 123 45 67"), false) // integer groups only
+  assert.equal(isMoneyShape("8.900.123.45.67"), false) // dots, not spaces
+  assert.equal(isMoneyShape("8.900.123.4567"), false) // four-digit tail is a group
+})
+
+test("nationalPhone: rejects dates and money, which a nearby label otherwise lets through", () => {
+  assert.equal(nationalPhone("12.12.2026"), false)
+  assert.equal(nationalPhone("2026-12-12"), false)
+  assert.equal(nationalPhone("12 345.67"), false)
+  assert.equal(nationalPhone("1 234 567.89"), false)
+  // The shape of a real number survives both checks.
+  assert.equal(nationalPhone("8 900 123 45 67"), true)
+  assert.equal(nationalPhone("(495) 123-45-67"), true)
+  assert.equal(nationalPhone("8.900.123.45.67"), true)
 })
 
 test("luhn: accepts valid numbers, rejects wrong check digits", () => {

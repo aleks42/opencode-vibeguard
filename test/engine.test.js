@@ -217,6 +217,40 @@ test("10-digit rule does not match inside a longer digit run", () => {
   assert.equal(out, "tel 892418772234")
 })
 
+test("a date is never redacted as a national phone", () => {
+  // Bare dates are not phones, and neither is one sitting in a price list whose
+  // wording ("Цены ознакомительные") happens to contain the label `тел`.
+  for (const text of [
+    "12.12.2026",
+    "тел. 12.12.2026",
+    "01.09.2026",
+    "тел. 12/12/2026",
+    "тел. 2026-12-12",
+    "Цены ознакомительные, по состоянию на 12.12.2026, 11:00 МСК",
+  ]) {
+    assert.equal(redact(text, phonePatterns), text)
+  }
+})
+
+test("a price is never redacted as a national phone", () => {
+  for (const text of [
+    "цена 37.01",
+    "цена 37,01",
+    "цена 1234.56",
+    "цена 12 345.67",
+    "1 234 567.89",
+    "Цены ознакомительные, цена 37.01",
+  ]) {
+    assert.equal(redact(text, phonePatterns), text)
+  }
+})
+
+test("the price-list wording does not label a nearby phone as data, but a real label still masks it", () => {
+  // `ознакомительные` contains `тел`, and a substring label used to be enough.
+  assert.match(redact("Цены ознакомительные, тел. 8 900 123 45 67", phonePatterns), /__VG_PHONE_[a-f0-9]{12}__/)
+  assert.match(redact("Звоните по телефону 8 900 123 45 67", phonePatterns), /__VG_PHONE_[a-f0-9]{12}__/)
+})
+
 const credentialsPatterns = buildPatternSet()
 
 test("credentials redacts Authorization header tokens", () => {
