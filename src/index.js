@@ -1,6 +1,7 @@
 import { loadConfig } from "./config.js"
 import { buildPatternSet } from "./patterns.js"
 import { PlaceholderSession } from "./session.js"
+import { SessionStore } from "./session-store.js"
 import { createLogger } from "./log.js"
 import { redactRequest, restoreToolInput } from "./targets.js"
 
@@ -61,6 +62,7 @@ export default {
 
     const patterns = buildPatternSet(config.patterns)
     const sessions = new Map()
+    const savedRevisions = new Map()
     const logger = createLogger({
       enabled: config.log.enabled,
       level: config.log.level,
@@ -68,10 +70,20 @@ export default {
       retentionDays: config.log.retentionDays,
     })
 
+    const store = config.persist.enabled
+      ? new SessionStore({
+          retentionDays: config.persist.retentionDays,
+          onError: (action, error) =>
+            logger.info("session_store_error", { action, error: String(error?.message ?? error) }),
+        })
+      : null
+    if (store) store.cleanup()
+
     logger.info("initialized", {
       config: config.loadedFrom || "unknown",
       log_level: logger.level,
       log: logger.path,
+      session_store: store ? store.dir : undefined,
       api: "v2",
     })
 
@@ -80,13 +92,40 @@ export default {
       if (!key) return null
       const existing = sessions.get(key)
       if (existing) return existing
-      const created = new PlaceholderSession({
-        prefix: config.prefix,
-        ttlMs: config.ttlMs,
-        maxMappings: config.maxMappings,
-      })
+
+      const snapshot = store ? store.load(key) : null
+      const created = snapshot
+        ? PlaceholderSession.fromSnapshot(snapshot, {
+            prefix: config.prefix,
+            ttlMs: config.ttlMs,
+            maxMappings: config.maxMappings,
+          })
+        : new PlaceholderSession({
+            prefix: config.prefix,
+            ttlMs: config.ttlMs,
+            maxMappings: config.maxMappings,
+          })
+      if (snapshot) {
+        logger.info("session_restored", { session: key, mappings: created.forward.size })
+      }
       sessions.set(key, created)
+      savedRevisions.set(key, created.revision)
       return created
+    }
+
+    /**
+     * Persist mapping changes at the end of a hook; an unchanged session only
+     * refreshes its file mtime so retention keeps it alive.
+     */
+    const persistSession = (sessionID, session) => {
+      if (!store || !session) return
+      const key = String(sessionID ?? "")
+      if (!key) return
+      if (session.revision !== (savedRevisions.get(key) ?? 0)) {
+        if (store.save(key, session.toSnapshot())) savedRevisions.set(key, session.revision)
+        return
+      }
+      store.touch(key)
     }
 
     const onRequest = async (event) => {
@@ -121,6 +160,8 @@ export default {
           categories: formatCategories(summary.categories),
         })
       }
+
+      persistSession(sessionID, session)
     }
 
     await Promise.all(REDACT_HOOKS.map((name) => ctx.session.hook(name, onRequest)))
@@ -156,6 +197,8 @@ export default {
           categories: formatCategories(summary.categories),
         })
       }
+
+      persistSession(event?.sessionID, session)
     })
   },
 }

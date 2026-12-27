@@ -18,6 +18,9 @@ const DURATION_RE = new RegExp(
 /** Default `ttl` when the config says nothing or says something unparseable: 1 hour. */
 const DEFAULT_TTL_MS = 60 * 60 * 1000
 
+/** Default retention for persisted sessions, in days (`0` = keep forever). */
+const DEFAULT_PERSIST_RETENTION_DAYS = 14
+
 function parseDurationMs(input) {
   const raw = String(input ?? "").trim()
   if (!raw) return DEFAULT_TTL_MS
@@ -49,6 +52,22 @@ function normalizeConfig(raw) {
   const maxMappings =
     Number.isFinite(session.max_mappings) && Number(session.max_mappings) > 0 ? Number(session.max_mappings) : 100000
 
+  // `session.persist` accepts `true` (enabled with default retention) or an
+  // object `{ enabled, retention_days }`. Off by default: persistence writes
+  // plaintext mappings to disk, so it is an explicit opt-in.
+  const persistRaw = session.persist
+  const persistCfg = persistRaw && typeof persistRaw === "object" ? persistRaw : {}
+  const persistEnabled =
+    persistRaw === true || Boolean(persistRaw && typeof persistRaw === "object" && persistCfg.enabled === true)
+  const persistRetentionDays =
+    Number.isFinite(persistCfg.retention_days) && Number(persistCfg.retention_days) >= 0
+      ? Number(persistCfg.retention_days)
+      : DEFAULT_PERSIST_RETENTION_DAYS
+  const persist = {
+    enabled: persistEnabled,
+    retentionDays: persistRetentionDays,
+  }
+
   const patterns = cfg.patterns && typeof cfg.patterns === "object" ? cfg.patterns : {}
 
   const logCfg = cfg.log && typeof cfg.log === "object" ? cfg.log : {}
@@ -67,6 +86,7 @@ function normalizeConfig(raw) {
     prefix,
     ttlMs,
     maxMappings,
+    persist,
     patterns,
     log,
   }

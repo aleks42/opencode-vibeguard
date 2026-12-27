@@ -3,7 +3,11 @@
   "placeholder_prefix": "__VG_",
   "session": {
     "ttl": "1h",
-    "max_mappings": 100000
+    "max_mappings": 100000,
+    "persist": {
+      "enabled": true,
+      "retention_days": 14
+    }
   },
   "log": {
     "enabled": true,
@@ -13,14 +17,17 @@
   },
   "patterns": {
     "keywords": [
+      { "value": "AcmeCorp", "category": "CLIENT" },
+      { "value": "AcmePortal", "category": "CLIENT_PROJECT" },
       { "value": "HideMe1", "category": "PRODUCT" },
       { "value": "HideMe2", "category": "PRODUCT" }
     ],
     "regex": [
-      { "pattern": "(?<![A-Za-z0-9_-])sk-(?:(?:proj|svcacct|service|admin)-[A-Za-z0-9_-]+|[A-Za-z0-9]+)T3BlbkFJ[A-Za-z0-9_-]+(?![A-Za-z0-9_-])", "category": "OPENAI_KEY" },
-      { "pattern": "(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])", "category": "OPENAI_KEY" },
-      { "pattern": "(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]+", "category": "GITHUB_TOKEN" },
-      { "pattern": "AKIA[0-9A-Z]{16}", "category": "AWS_ACCESS_KEY" }
+      { "pattern": "(?<![A-Za-z0-9_-])sk-(?:(?:proj|svcacct|service|admin)-[A-Za-z0-9_-]+|[A-Za-z0-9]+)T3BlbkFJ[A-Za-z0-9_-]+(?![A-Za-z0-9_-])", "flags": "", "category": "OPENAI_KEY" },
+      { "pattern": "(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])", "flags": "", "category": "OPENAI_KEY" },
+      { "pattern": "(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]+", "flags": "", "category": "GITHUB_TOKEN" },
+      { "pattern": "AKIA[0-9A-Z]{16}", "flags": "", "category": "AWS_ACCESS_KEY" },
+      { "pattern": "EXAMPLE-INTERNAL-[0-9a-f]{12}", "flags": "i", "category": "EXAMPLE_TOKEN" }
     ],
     "context_window": 30,
     "exclude": ["example.com", "localhost", "127.0.0.1", "0.0.0.0"]

@@ -31,6 +31,48 @@ export class PlaceholderSession {
     this.created = new Map()
     /** @type {Map<string,string>} lowercase placeholder -> canonical placeholder */
     this.normalized = new Map()
+    /** Monotonic counter bumped on every mapping change, for persistence. */
+    this.revision = 0
+  }
+
+  /**
+   * Serialize the secret and the placeholder mappings for on-disk persistence.
+   * Only the forward map is stored; the reverse/normalized indexes are rebuilt
+   * on load. `lastUsedAt` is intentionally not stored: resuming a session
+   * refreshes the idle TTL for its mappings.
+   */
+  toSnapshot() {
+    return {
+      secret: Buffer.from(this.secret).toString("hex"),
+      mappings: [...this.forward.entries()].map(([placeholder, original]) => ({ placeholder, original })),
+    }
+  }
+
+  /**
+   * Rebuild a session from `toSnapshot()` output, reusing the saved secret so
+   * deterministic placeholders stay stable across process restarts.
+   * @param {{ secret?: string, mappings?: Array<{placeholder?: string, original?: string}> }} snapshot
+   * @param {{ prefix?: string, ttlMs?: number, maxMappings?: number }} [options]
+   */
+  static fromSnapshot(snapshot, options = {}) {
+    const rawSecret = snapshot && typeof snapshot.secret === "string" ? snapshot.secret.trim() : ""
+    const secret = /^[0-9a-fA-F]{64}$/.test(rawSecret) ? Uint8Array.from(Buffer.from(rawSecret, "hex")) : undefined
+    const session = new PlaceholderSession({ ...options, ...(secret ? { secret } : {}) })
+
+    const mappings = Array.isArray(snapshot?.mappings) ? snapshot.mappings : []
+    const now = Date.now()
+    const max =
+      Number.isFinite(session.maxMappings) && session.maxMappings > 0 ? session.maxMappings : Infinity
+    for (const entry of mappings) {
+      if (!entry || typeof entry !== "object") continue
+      const placeholder = typeof entry.placeholder === "string" ? entry.placeholder : ""
+      const original = typeof entry.original === "string" ? entry.original : ""
+      if (!placeholder || !original) continue
+      if (session.forward.has(placeholder) || session.reverse.has(original)) continue
+      if (session.forward.size >= max) break
+      session.register(placeholder, original, now)
+    }
+    return session
   }
 
   /**
@@ -47,6 +89,7 @@ export class PlaceholderSession {
     this.reverse.set(original, placeholder)
     this.created.set(placeholder, now)
     this.normalized.set(placeholder.toLowerCase(), placeholder)
+    this.revision++
   }
 
   /**
@@ -59,6 +102,7 @@ export class PlaceholderSession {
     this.created.delete(placeholder)
     this.normalized.delete(placeholder.toLowerCase())
     if (original !== undefined && this.reverse.get(original) === placeholder) this.reverse.delete(original)
+    this.revision++
   }
 
   /**
@@ -93,13 +137,21 @@ export class PlaceholderSession {
    * Resolve a placeholder to its original value. An exact match wins; otherwise
    * the case-folded index is consulted, because the model may retype a
    * placeholder (`__vg_client_...`) although it was issued as `__VG_CLIENT_...`.
+   * A successful lookup refreshes the idle TTL: a restored placeholder used
+   * only through a tool call must stay alive as long as that call matches it.
    * @param {string} placeholder
    */
   lookup(placeholder) {
     const exact = this.forward.get(placeholder)
-    if (exact !== undefined) return exact
+    if (exact !== undefined) {
+      if (this.created.has(placeholder)) this.created.set(placeholder, Date.now())
+      return exact
+    }
     const canonical = this.normalized.get(String(placeholder ?? "").toLowerCase())
-    return canonical === undefined ? undefined : this.forward.get(canonical)
+    if (canonical === undefined) return undefined
+    const original = this.forward.get(canonical)
+    if (original !== undefined && this.created.has(canonical)) this.created.set(canonical, Date.now())
+    return original
   }
 
   lookupReverse(original) {

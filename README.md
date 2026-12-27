@@ -155,9 +155,54 @@ has gone unused for that long, so an actively reused value never expires
 mid-session. `session.max_mappings` (default `100000`) caps the per-session
 mapping table; when it is full, the least recently used entry is evicted.
 
+### Persistence across restarts
+
+By default, session secrets and placeholder mappings live only in memory, so a
+restart of opencode makes placeholders from older transcript messages
+unrestorable. Set `session.persist.enabled` to keep them across restarts
+(useful when you close opencode overnight or after a long pause):
+
+```json
+{
+  "session": {
+    "persist": {
+      "enabled": true,
+      "retention_days": 14
+    }
+  }
+}
+```
+
+`persist` may also be `true` as a shorthand for `{ "enabled": true }` with the
+default retention. What is stored per session:
+
+- the session HMAC secret, so the same real values produce the same placeholders
+  after a restart;
+- the `placeholder -> original` mappings, so placeholders still restore even if
+  the original disappeared from the transcript (e.g. after compaction).
+
+Files live in one known directory under the opencode data dir:
+
+```
+<opencode data dir>/vibeguard/sessions/<hash>.json
+```
+
+(`<opencode data dir>` is `XDG_DATA_HOME` if set, otherwise
+`~/.local/share`, plus `opencode`; the plugin log is in `<opencode data dir>/log`.)
+The files contain the real values in plaintext and are created with owner-only
+permissions, so treat that directory like the opencode database itself. Delete
+the directory to remove all persisted sessions.
+
+`retention_days` (default `14`) deletes sessions unused for longer than that,
+checked at startup and at most once a day while opencode runs; an active session
+refreshes its timestamp on every hook. `0` keeps them forever. Files for sessions
+older than the retention are removed automatically; temp files used for atomic
+writes are cleaned up as well. Set `persist.enabled` to `false` (the default) to
+keep everything in memory only.
+
 ### Custom regex
 
-`patterns.regex` is a list of `{ "pattern": "...", "category": "..." }` entries applied before the builtins (Go-style leading `(?i)`/`(?m)` is supported). The example config ships an OpenAI key rule as two patterns: a precise one anchored on the `T3BlbkFJ` marker (base64 of `OpenAI`) covering legacy, `proj`, `svcacct`, `service` and `admin` keys, plus a broad fallback for marker-less `sk-` keys of 20+ characters. Both use lookarounds, so an `sk-` that is merely part of a word (`task-`, `risk-`, `disk-`) is not matched.
+`patterns.regex` is a list of `{ "pattern": "...", "category": "..." }` entries (optional `"flags"` adds JS regex flags; Go-style leading `(?i)`/`(?m)` is also supported). The example config ships an OpenAI key rule as two patterns: a precise one anchored on the `T3BlbkFJ` marker (base64 of `OpenAI`) covering legacy, `proj`, `svcacct`, `service` and `admin` keys, plus a broad fallback for marker-less `sk-` keys of 20+ characters. Both use lookarounds, so an `sk-` that is merely part of a word (`task-`, `risk-`, `disk-`) is not matched.
 
 ### Built-in patterns
 
