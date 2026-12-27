@@ -141,6 +141,15 @@ Config lookup order (first match wins):
 
 See `vibeguard.config.json.example` for an example.
 
+The config is read **once, when the plugin is set up** (`loadConfig()` in
+`src/index.js`), and is not hot-reloaded. Editing `vibeguard.config.json`
+while opencode is running does not change the rules in memory: a keyword or
+regex added after startup keeps passing through to the provider unmasked until
+the plugin is reloaded (`opencode service restart`, or a plugin reload that
+runs `setup()` again). The plugin log records each load as an `initialized`
+line; if that timestamp is older than the last edit to the config file, the
+running process is still using the previous rules.
+
 `session.ttl` (default `1h`) is an **idle** timeout: a mapping is dropped once it
 has gone unused for that long, so an actively reused value never expires
 mid-session. `session.max_mappings` (default `100000`) caps the per-session
